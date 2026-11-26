@@ -11,13 +11,16 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	ocinfrav1 "github.com/openshift/api/config/v1"
 	imagev1 "github.com/openshift/api/image/v1"
 	fakeimageclient "github.com/openshift/client-go/image/clientset/versioned/fake"
 	fakeimagev1client "github.com/openshift/client-go/image/clientset/versioned/typed/image/v1/fake"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
+	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/storage"
 	mcoshared "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/shared"
 	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/config"
@@ -156,6 +159,17 @@ func TestRender(t *testing.T) {
 		assert.True(t, slices.ContainsFunc(rsResources, isMCOAManagerDeployment), "MCOA must be rendered")
 		requireRightSizingTelemetryRule(t, rsResources, RightSizingEnabledTelemetryExpr, RightSizingClustersTelemetryExpr)
 	})
+
+	// Every right-sizing kind off, but another MCOA capability on, so MCOA is rendered and its gauges are there.
+	t.Run("telemetry rule reads the gauges while only another MCOA capability is on", func(t *testing.T) {
+		idCR := mchcr.DeepCopy()
+		idCR.Spec.Capabilities = &mcov1beta2.CapabilitiesSpec{Platform: &mcov1beta2.PlatformCapabilitiesSpec{}}
+		idCR.Spec.Capabilities.Platform.Analytics.IncidentDetection.Enabled = true
+		idResources, err := NewMCORenderer(idCR, kubeClient, imageClient).Render(t.Context())
+		require.NoError(t, err)
+		assert.True(t, slices.ContainsFunc(idResources, isMCOAManagerDeployment), "MCOA must be rendered")
+		requireRightSizingTelemetryRule(t, idResources, RightSizingEnabledTelemetryExpr, RightSizingClustersTelemetryExpr)
+	})
 }
 
 func TestRightSizingTelemetryExprs(t *testing.T) {
@@ -177,25 +191,57 @@ func TestRightSizingTelemetryExprs(t *testing.T) {
 		})
 	}
 
-	// The constant sets kind to exactly the 4 values that the MCOA gauges and the CMO Telemetry allowlist use.
-	parsed, err := parser.ParseExpr(RightSizingZeroTelemetryExpr)
-	require.NoError(t, err)
-	var kinds []string
-	parser.Inspect(parsed, func(node parser.Node, _ []parser.Node) error {
-		call, ok := node.(*parser.Call)
-		if !ok || call.Func.Name != "label_replace" {
-			return nil
+	// Each gauge expression reads only its MCOA gauge, only in the MCO namespace, where MCO deploys MCOA, and only
+	// the 4 kinds that the CMO Telemetry allowlist uses. The metric names are MCOA's, so the test spells them out.
+	for metric, expr := range map[string]string{
+		"acm_rightsizing_recommendation_enabled":          RightSizingEnabledTelemetryExpr,
+		"acm_rightsizing_recommendation_managed_clusters": RightSizingClustersTelemetryExpr,
+	} {
+		t.Run(metric, func(t *testing.T) {
+			parsed, err := parser.ParseExpr(expr)
+			require.NoError(t, err)
+			var selectors []*parser.VectorSelector
+			parser.Inspect(parsed, func(node parser.Node, _ []parser.Node) error {
+				if vs, ok := node.(*parser.VectorSelector); ok {
+					selectors = append(selectors, vs)
+				}
+				return nil
+			})
+			require.Len(t, selectors, 1)
+			matchers := map[string]string{}
+			for _, m := range selectors[0].LabelMatchers {
+				matchers[m.Name+" "+m.Type.String()] = m.Value
+			}
+			assert.Equal(t, map[string]string{
+				"__name__ =":  metric,
+				"namespace =": config.GetDefaultNamespace(),
+				"kind =~":     "namespace|pod|virtualization|workload",
+			}, matchers)
+		})
+	}
+
+	// The constant evaluates to 0 for exactly the 4 kinds.
+	t.Run("constant evaluates to 0 per kind", func(t *testing.T) {
+		engine := promql.NewEngine(promql.EngineOpts{MaxSamples: 100, Timeout: 10 * time.Second})
+		noData := storage.QueryableFunc(func(_, _ int64) (storage.Querier, error) { return storage.NoopQuerier(), nil })
+		query, err := engine.NewInstantQuery(t.Context(), noData, nil, RightSizingZeroTelemetryExpr, time.Unix(600, 0))
+		require.NoError(t, err)
+		t.Cleanup(query.Close)
+		result := query.Exec(t.Context())
+		require.NoError(t, result.Err)
+		vector, err := result.Vector()
+		require.NoError(t, err)
+		got := map[string]float64{}
+		for _, sample := range vector {
+			got[sample.Metric.String()] = sample.F
 		}
-		require.Len(t, call.Args, 5)
-		label, ok := call.Args[1].(*parser.StringLiteral)
-		require.True(t, ok)
-		assert.Equal(t, "kind", label.Val)
-		kind, ok := call.Args[2].(*parser.StringLiteral)
-		require.True(t, ok)
-		kinds = append(kinds, kind.Val)
-		return nil
+		assert.Equal(t, map[string]float64{
+			`{kind="namespace"}`:      0,
+			`{kind="pod"}`:            0,
+			`{kind="virtualization"}`: 0,
+			`{kind="workload"}`:       0,
+		}, got)
 	})
-	assert.ElementsMatch(t, []string{"namespace", "pod", "virtualization", "workload"}, kinds)
 }
 
 func isMCOAManagerDeployment(obj *unstructured.Unstructured) bool {

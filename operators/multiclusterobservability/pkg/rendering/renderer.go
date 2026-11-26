@@ -38,10 +38,12 @@ const (
 	rightSizingClustersRecord     = "kind:acm_rightsizing_recommendation_managed_clusters:max"
 
 	// RightSizingEnabledTelemetryExpr reads the MCOA gauge that reports whether each right-sizing kind is on.
-	RightSizingEnabledTelemetryExpr = `max by (kind) (acm_rightsizing_recommendation_enabled)`
+	// Both gauge expressions read only the MCO namespace, where MCO deploys MCOA, and only the 4 kinds, so a
+	// same-named series from another namespace or an unknown kind cannot change what Telemetry sends.
+	RightSizingEnabledTelemetryExpr = `max by (kind) (acm_rightsizing_recommendation_enabled{namespace="open-cluster-management-observability",kind=~"namespace|pod|virtualization|workload"})`
 	// RightSizingClustersTelemetryExpr reads the MCOA gauge that counts, per kind, the managed clusters that
 	// get the kind's recommendation rule.
-	RightSizingClustersTelemetryExpr = `max by (kind) (acm_rightsizing_recommendation_managed_clusters)`
+	RightSizingClustersTelemetryExpr = `max by (kind) (acm_rightsizing_recommendation_managed_clusters{namespace="open-cluster-management-observability",kind=~"namespace|pod|virtualization|workload"})`
 	// RightSizingZeroTelemetryExpr is a constant 0 per kind. Both records use it while MCOA is removed, so the
 	// hub keeps reporting every kind as off.
 	RightSizingZeroTelemetryExpr = `max by (kind) (label_replace(vector(0), "kind", "namespace", "", "") or label_replace(vector(0), "kind", "pod", "", "") or label_replace(vector(0), "kind", "virtualization", "", "") or label_replace(vector(0), "kind", "workload", "", ""))`
@@ -144,7 +146,7 @@ func (r *MCORenderer) Render(ctx context.Context) ([]*unstructured.Unstructured,
 	resources = append(resources, proxyResources...)
 
 	// load and render multicluster-observability-addon templates
-	if MCOAEnabled(r.cr) || RightSizingEnabled(r.cr) {
+	if MCOARequired(r.cr) {
 		mcoaResources, err := r.MCOAResources(ctx, namespace, labels)
 		if err != nil {
 			return nil, err
@@ -220,8 +222,7 @@ func (r *MCORenderer) NamespaceAndLabels() (string, map[string]string) {
 // MCOA ships hub rules that carry its app.kubernetes.io/component values to the managed clusters.
 func (r *MCORenderer) renderRightSizingTelemetryRule() (*unstructured.Unstructured, error) {
 	enabledExpr, clustersExpr := RightSizingZeroTelemetryExpr, RightSizingZeroTelemetryExpr
-	// The same test as the MCOA gate in Render().
-	if MCOAEnabled(r.cr) || RightSizingEnabled(r.cr) {
+	if MCOARequired(r.cr) {
 		enabledExpr, clustersExpr = RightSizingEnabledTelemetryExpr, RightSizingClustersTelemetryExpr
 	}
 

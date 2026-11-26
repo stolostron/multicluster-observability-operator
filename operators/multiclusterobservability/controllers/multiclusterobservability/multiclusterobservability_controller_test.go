@@ -1953,6 +1953,8 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 		name      = "monitoring"
 		namespace = config.GetDefaultNamespace()
 		mcoUID    = types.UID("mco-uid-adc-cleanup-test")
+		// mcoaManager is the MCOA manager Deployment that MCO deploys while MCOA is required.
+		mcoaManager = "multicluster-observability-addon-manager"
 	)
 
 	newMCO := func(caps *mcov1beta2.CapabilitiesSpec, enableMetrics bool) *mcov1beta2.MultiClusterObservability {
@@ -2012,6 +2014,8 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 		capabilities  *mcov1beta2.CapabilitiesSpec
 		enableMetrics bool
 		expectADC     bool
+		// expectMCOA: the MCOA manager Deployment exists after the reconcile, so MCOA was not torn down.
+		expectMCOA bool
 		// seedRuleExprs, when set, seeds the right-sizing Telemetry rule with these exprs, so the reconcile has to
 		// update the rule instead of creating it.
 		seedRuleExprs []string
@@ -2070,6 +2074,24 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			},
 			enableMetrics: true,
 			expectADC:     true,
+			expectMCOA:    true,
+			seedRuleExprs: constExprs,
+			wantRuleExprs: gaugeExprs,
+		},
+		{
+			name: "MCOA kept and the telemetry rule reads the gauges while only incident detection is on",
+			// Every right-sizing kind off, but another MCOA capability on: MCOARequired holds, so the controller must not
+			// tear MCOA down, and the rule reads the MCOA gauges (all kinds report 0).
+			capabilities: &mcov1beta2.CapabilitiesSpec{
+				Platform: &mcov1beta2.PlatformCapabilitiesSpec{
+					Analytics: mcov1beta2.PlatformAnalyticsSpec{
+						IncidentDetection: mcov1beta2.PlatformIncidentDetectionSpec{Enabled: true},
+					},
+				},
+			},
+			enableMetrics: true,
+			expectADC:     true,
+			expectMCOA:    true,
 			seedRuleExprs: constExprs,
 			wantRuleExprs: gaugeExprs,
 		},
@@ -2129,6 +2151,13 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 					Data: map[string]string{"client-ca-file": "test"},
 				},
 				newStorageClass("gp2", true),
+				// The MCOA manager Deployment as an earlier reconcile left it while MCOA was deployed, so a teardown
+				// has something to remove.
+				&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+					Name:            mcoaManager,
+					Namespace:       namespace,
+					OwnerReferences: []metav1.OwnerReference{*controllerRef},
+				}},
 			}
 			if tt.seedRuleExprs != nil {
 				objs = append(objs, newTelemetryRule(controllerRef, tt.seedRuleExprs))
@@ -2190,6 +2219,13 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			} else {
 				assert.True(t, errors.IsNotFound(err),
 					"AddOnDeploymentConfig should be undeployed when capabilities were never configured")
+			}
+
+			err = cl.Get(t.Context(), types.NamespacedName{Name: mcoaManager, Namespace: namespace}, &appsv1.Deployment{})
+			if tt.expectMCOA {
+				require.NoError(t, err, "the MCOA manager Deployment must stay while MCOARequired holds")
+			} else {
+				assert.True(t, errors.IsNotFound(err), "the MCOA teardown must remove the MCOA manager Deployment")
 			}
 
 			// The rule outlives the MCOA teardown, keeps its controller reference, and its exprs follow the MCOA gate.

@@ -484,6 +484,13 @@ func MCOAEnabled(cr *obv1beta2.MultiClusterObservability) bool {
 	return mcoaEnabled
 }
 
+// MCOARequired reports whether MCO deploys MCOA: an MCOA capability or a right-sizing kind is on. Render()
+// deploys MCOA on it, the controller tears MCOA down without it, and the right-sizing Telemetry rule reads the
+// MCOA gauges on it, so the three always agree.
+func MCOARequired(cr *obv1beta2.MultiClusterObservability) bool {
+	return MCOAEnabled(cr) || RightSizingEnabled(cr)
+}
+
 // RightSizingConfigured returns true when the platform capabilities block exists in
 // the MCO CR spec (Capabilities.Platform != nil), even if every right-sizing feature
 // under it is disabled. It distinguishes "right-sizing was configured but disabled"
