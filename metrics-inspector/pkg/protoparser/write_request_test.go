@@ -6,6 +6,7 @@ package protoparser
 
 import (
 	"bytes"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
 	"github.com/prometheus/prometheus/prompb"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func TestParseStreamAndUnmarshalWriteRequest(t *testing.T) {
@@ -107,12 +109,13 @@ func TestParseStreamRW1ProtocolEdgeCases(t *testing.T) {
 	}
 
 	tests := []struct {
-		name      string
-		body      []byte
-		maxSize   int64
-		wantCount int
-		wantHash  uint64
-		wantErr   bool
+		name       string
+		body       []byte
+		maxSize    int64
+		wantCount  int
+		wantHash   uint64
+		wantLabels []prompb.Label
+		wantErr    bool
 	}{
 		{
 			name:      "empty WriteRequest",
@@ -174,6 +177,92 @@ func TestParseStreamRW1ProtocolEdgeCases(t *testing.T) {
 			wantHash:  refHash,
 		},
 		{
+			name: "float native histograms, StaleNaN, and multiple samples skipped without affecting label hash",
+			body: marshalSnappy(t, &prompb.WriteRequest{
+				Timeseries: []prompb.TimeSeries{
+					{
+						Labels: histLabels,
+						Samples: []prompb.Sample{
+							{Value: 0.5, Timestamp: 1700000000000},
+							{Value: math.Float64frombits(0x7ff0000000000002), Timestamp: 1700000060000}, // Prometheus StaleNaN
+						},
+						Histograms: []prompb.Histogram{
+							{
+								Count:          &prompb.Histogram_CountFloat{CountFloat: 12.5},
+								Sum:            99.25,
+								Schema:         2,
+								ZeroThreshold:  0.001,
+								ZeroCount:      &prompb.Histogram_ZeroCountFloat{ZeroCountFloat: 1.5},
+								NegativeSpans:  []prompb.BucketSpan{{Offset: 0, Length: 1}},
+								NegativeCounts: []float64{2.5},
+								PositiveSpans:  []prompb.BucketSpan{{Offset: 0, Length: 2}},
+								PositiveCounts: []float64{3.5, 5.0},
+								ResetHint:      prompb.Histogram_YES,
+								Timestamp:      1700000060000,
+							},
+						},
+					},
+				},
+			}),
+			wantCount: 1,
+			wantHash:  refHash,
+		},
+		{
+			name: "UTF-8 label names and values preserved",
+			body: marshalSnappy(t, &prompb.WriteRequest{
+				Timeseries: []prompb.TimeSeries{
+					{
+						Labels: []prompb.Label{
+							{Name: "__name__", Value: "http.server.duration"},
+							{Name: "cluster", Value: "eu-west-🚀"},
+							{Name: "k8s.namespace.name", Value: "équipe-obs"},
+						},
+						Samples: []prompb.Sample{{Value: 1, Timestamp: 1700000000000}},
+					},
+				},
+			}),
+			wantCount: 1,
+			wantLabels: []prompb.Label{
+				{Name: "__name__", Value: "http.server.duration"},
+				{Name: "cluster", Value: "eu-west-🚀"},
+				{Name: "k8s.namespace.name", Value: "équipe-obs"},
+			},
+		},
+		{
+			name: "unknown future protobuf fields in WriteRequest and TimeSeries skipped cleanly",
+			body: func() []byte {
+				raw, err := proto.Marshal(&prompb.WriteRequest{
+					Timeseries: []prompb.TimeSeries{
+						{
+							Labels:  histLabels,
+							Samples: []prompb.Sample{{Value: 1, Timestamp: 1700000000000}},
+						},
+					},
+				})
+				if err != nil {
+					t.Fatalf("proto.Marshal failed: %v", err)
+				}
+				// Append an unknown field #99 (length-delimited) to WriteRequest.
+				raw = protowire.AppendTag(raw, 99, protowire.BytesType)
+				raw = protowire.AppendString(raw, "future-extension-payload")
+				return snappy.Encode(nil, raw)
+			}(),
+			wantCount: 1,
+			wantHash:  refHash,
+		},
+		{
+			name: "Snappy framed stream rejected (RW 1.0 mandates block format)",
+			body: func() []byte {
+				var buf bytes.Buffer
+				w := snappy.NewBufferedWriter(&buf)
+				raw, _ := proto.Marshal(&prompb.WriteRequest{})
+				_, _ = w.Write(raw)
+				_ = w.Close()
+				return buf.Bytes()
+			}(),
+			wantErr: true,
+		},
+		{
 			name:    "empty HTTP body rejected as invalid Snappy",
 			body:    nil,
 			wantErr: true,
@@ -205,10 +294,15 @@ func TestParseStreamRW1ProtocolEdgeCases(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/write", bytes.NewReader(tc.body))
 			var gotCount int
 			var gotHash uint64
+			var gotLabels []prompb.Label
 			err := ParseStream(req, false, maxSize, func(wr *WriteRequest) error {
 				gotCount = len(wr.Timeseries)
 				if gotCount > 0 {
 					gotHash = wr.Timeseries[0].Hash
+					gotLabels = make([]prompb.Label, len(wr.Timeseries[0].Labels))
+					for i, l := range wr.Timeseries[0].Labels {
+						gotLabels[i] = prompb.Label{Name: string([]byte(l.Name)), Value: string([]byte(l.Value))}
+					}
 				}
 				return nil
 			})
@@ -226,6 +320,16 @@ func TestParseStreamRW1ProtocolEdgeCases(t *testing.T) {
 			}
 			if tc.wantHash != 0 && gotHash != tc.wantHash {
 				t.Fatalf("series hash = %d, want %d (skipped fields must not affect fingerprint)", gotHash, tc.wantHash)
+			}
+			if len(tc.wantLabels) > 0 {
+				if len(gotLabels) != len(tc.wantLabels) {
+					t.Fatalf("len(labels) = %d, want %d (%+v)", len(gotLabels), len(tc.wantLabels), gotLabels)
+				}
+				for i, want := range tc.wantLabels {
+					if gotLabels[i].Name != want.Name || gotLabels[i].Value != want.Value {
+						t.Fatalf("label[%d] = {%q: %q}, want {%q: %q}", i, gotLabels[i].Name, gotLabels[i].Value, want.Name, want.Value)
+					}
+				}
 			}
 		})
 	}

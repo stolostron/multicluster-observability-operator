@@ -755,3 +755,225 @@ func TestParseLogLevel(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteWriteV1HTTPCompliance(t *testing.T) {
+	cfg, err := estimator.ParseConfig([]byte(`
+streams:
+  - interval: 15m
+    group_by: [cluster]
+    hll_precision: 14
+    calculate_churn: false
+`))
+	if err != nil {
+		t.Fatalf("ParseConfig failed: %v", err)
+	}
+	eng, err := estimator.NewEngine(cfg)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Stop()
+
+	pusher := remotewrite.NewPusher(remotewrite.PusherConfig{TenantID: "default-tenant"}, eng)
+	inspector := bucketinspect.NewInspector(nil, bucketinspect.InspectorConfig{})
+	metrics := &serverMetrics{}
+	mux := newServerMux(eng, pusher, inspector, metrics, remotewrite.DefaultTenantHeader, 1024, false, slog.Default())
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	marshalSnappy := func(wr *prompb.WriteRequest) []byte {
+		pb, err := wr.Marshal()
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		return snappy.Encode(nil, pb)
+	}
+
+	validPayload := marshalSnappy(&prompb.WriteRequest{
+		Timeseries: []prompb.TimeSeries{
+			{
+				Labels: []prompb.Label{
+					{Name: "__name__", Value: "up"},
+					{Name: "cluster", Value: "managed-1"},
+				},
+				Samples: []prompb.Sample{{Value: 1, Timestamp: 1700000000000}},
+			},
+		},
+	})
+
+	// Build a Snappy *framed* stream payload (RW 1.0 strictly mandates Snappy *block* format).
+	var framedBuf bytes.Buffer
+	fw := snappy.NewBufferedWriter(&framedBuf)
+	validRaw, _ := (&prompb.WriteRequest{}).Marshal()
+	_, _ = fw.Write(validRaw)
+	_ = fw.Close()
+
+	oversizedPayload := marshalSnappy(&prompb.WriteRequest{
+		Timeseries: []prompb.TimeSeries{
+			{
+				Labels: []prompb.Label{
+					{Name: "__name__", Value: "large_metric"},
+					{Name: "cluster", Value: strings.Repeat("a", 2048)},
+				},
+				Samples: []prompb.Sample{{Value: 1, Timestamp: 1700000000000}},
+			},
+		},
+	})
+
+	tests := []struct {
+		name           string
+		method         string
+		headers        map[string]string
+		body           []byte
+		wantStatus     int
+		wantAcceptHdrs bool
+	}{
+		{
+			name:       "GET rejected with 405 Method Not Allowed",
+			method:     http.MethodGet,
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:   "standard RW 1.0 headers accepted with 204",
+			method: http.MethodPost,
+			headers: map[string]string{
+				"Content-Encoding":                  "snappy",
+				"Content-Type":                      "application/x-protobuf",
+				"X-Prometheus-Remote-Write-Version": "0.1.0",
+			},
+			body:       validPayload,
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name:   "explicit RW 1.0 proto parameter accepted with 204",
+			method: http.MethodPost,
+			headers: map[string]string{
+				"Content-Encoding": "snappy",
+				"Content-Type":     "application/x-protobuf;proto=prometheus.WriteRequest",
+			},
+			body:       validPayload,
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name:   "empty WriteRequest accepted with 204",
+			method: http.MethodPost,
+			headers: map[string]string{
+				"Content-Encoding": "snappy",
+				"Content-Type":     "application/x-protobuf",
+			},
+			body:       marshalSnappy(&prompb.WriteRequest{}),
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name:   "metadata-only WriteRequest accepted with 204",
+			method: http.MethodPost,
+			headers: map[string]string{
+				"Content-Encoding": "snappy",
+				"Content-Type":     "application/x-protobuf",
+			},
+			body: marshalSnappy(&prompb.WriteRequest{
+				Metadata: []prompb.MetricMetadata{
+					{Type: prompb.MetricMetadata_GAUGE, MetricFamilyName: "up"},
+				},
+			}),
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name:   "RW 2.0 Content-Type rejected with 415 and Accept headers",
+			method: http.MethodPost,
+			headers: map[string]string{
+				"Content-Encoding":                  "snappy",
+				"Content-Type":                      "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+				"X-Prometheus-Remote-Write-Version": "2.0.0",
+				remotewrite.DefaultTenantHeader:     "should-not-apply",
+			},
+			body:           validPayload,
+			wantStatus:     http.StatusUnsupportedMediaType,
+			wantAcceptHdrs: true,
+		},
+		{
+			name:   "unsupported zstd Content-Encoding rejected with 415",
+			method: http.MethodPost,
+			headers: map[string]string{
+				"Content-Encoding": "zstd",
+				"Content-Type":     "application/x-protobuf",
+			},
+			body:           validPayload,
+			wantStatus:     http.StatusUnsupportedMediaType,
+			wantAcceptHdrs: true,
+		},
+		{
+			name:   "unsupported JSON Content-Type rejected with 415",
+			method: http.MethodPost,
+			headers: map[string]string{
+				"Content-Encoding": "snappy",
+				"Content-Type":     "application/json",
+			},
+			body:           validPayload,
+			wantStatus:     http.StatusUnsupportedMediaType,
+			wantAcceptHdrs: true,
+		},
+		{
+			name:   "Snappy framed format rejected with 400 (RW 1.0 requires block format)",
+			method: http.MethodPost,
+			headers: map[string]string{
+				"Content-Encoding": "snappy",
+				"Content-Type":     "application/x-protobuf",
+			},
+			body:       framedBuf.Bytes(),
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:   "corrupt Snappy rejected with 400",
+			method: http.MethodPost,
+			headers: map[string]string{
+				"Content-Encoding": "snappy",
+				"Content-Type":     "application/x-protobuf",
+			},
+			body:       []byte{0xff, 0xff, 0xff, 0xff},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:   "oversized payload rejected with 400",
+			method: http.MethodPost,
+			headers: map[string]string{
+				"Content-Encoding": "snappy",
+				"Content-Type":     "application/x-protobuf",
+			},
+			body:       oversizedPayload,
+			wantStatus: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, srv.URL+"/api/v1/write", bytes.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("NewRequest failed: %v", err)
+			}
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("HTTP request failed: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != tc.wantStatus {
+				body, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status = %d, want %d (body=%q)", resp.StatusCode, tc.wantStatus, string(body))
+			}
+			if tc.wantAcceptHdrs {
+				if got := resp.Header.Get("Accept"); !strings.Contains(got, "prometheus.WriteRequest") {
+					t.Errorf("Accept header = %q, want prometheus.WriteRequest", got)
+				}
+				if got := resp.Header.Get("Accept-Encoding"); got != "snappy" {
+					t.Errorf("Accept-Encoding header = %q, want snappy", got)
+				}
+			}
+		})
+	}
+
+	if got := pusher.TenantID(); got != "default-tenant" {
+		t.Errorf("rejected 415 request mutated pusher tenant to %q, want default-tenant", got)
+	}
+}
