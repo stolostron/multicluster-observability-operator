@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -543,6 +544,13 @@ func registerWriteHandlers(
 			http.Error(w, "client certificate required", http.StatusUnauthorized)
 			return
 		}
+		if err := validateRW1Headers(r); err != nil {
+			m.writeErrorsTotal.Add(1)
+			w.Header().Set("Accept", "application/x-protobuf;proto=prometheus.WriteRequest")
+			w.Header().Set("Accept-Encoding", "snappy")
+			http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
+			return
+		}
 		m.writeRequestsTotal.Add(1)
 
 		err := protoparser.ParseStream(r, eng.FingerprintLabels(), maxRequestSize, func(wr *protoparser.WriteRequest) error {
@@ -566,6 +574,28 @@ func registerWriteHandlers(
 
 	mux.HandleFunc("/api/v1/write", writeHandler)
 	mux.HandleFunc("/cardinality/api/v1/write", writeHandler)
+}
+
+// validateRW1Headers rejects unsupported encodings (e.g. zstd/gzip) and non-RW1 media types
+// (e.g. Remote Write 2.0 proto=io.prometheus.write.v2.Request) with HTTP 415 while remaining
+// tolerant of senders or proxies that omit optional headers.
+func validateRW1Headers(r *http.Request) error {
+	if enc := strings.TrimSpace(r.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "snappy") {
+		return fmt.Errorf("unsupported Content-Encoding %q: only snappy is supported", enc)
+	}
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mediaType, params, err := mime.ParseMediaType(ct)
+		if err != nil {
+			return fmt.Errorf("invalid Content-Type %q: %w", ct, err)
+		}
+		if mediaType != "application/x-protobuf" {
+			return fmt.Errorf("unsupported Content-Type %q: only application/x-protobuf is supported", mediaType)
+		}
+		if protoParam := params["proto"]; protoParam != "" && protoParam != "prometheus.WriteRequest" {
+			return fmt.Errorf("unsupported protobuf message %q: only Remote Write v1 (prometheus.WriteRequest) is supported", protoParam)
+		}
+	}
+	return nil
 }
 
 func registerMetricsHandlers(
