@@ -105,7 +105,9 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 			},
 		}
 	}
-	render := func(mco *mcov1beta2.MultiClusterObservability) []*unstructured.Unstructured {
+	// The helpers that assert take the caller's t, so a failure is reported on, and
+	// stops, only the subtest that hit it.
+	render := func(t testing.TB, mco *mcov1beta2.MultiClusterObservability) []*unstructured.Unstructured {
 		t.Helper()
 		renderer := rendering.NewMCORenderer(mco, c, nil).WithRendererOptions(&rendering.RendererOptions{
 			MCOAOptions: rendering.MCOARendererOptions{MetricsHubHostname: "obs.example.com"},
@@ -116,9 +118,9 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 		return resources
 	}
 	// deploy applies the ADC the way the main reconcile does for the given CR.
-	deploy := func(mco *mcov1beta2.MultiClusterObservability) {
+	deploy := func(t testing.TB, mco *mcov1beta2.MultiClusterObservability) {
 		t.Helper()
-		for _, res := range render(mco) {
+		for _, res := range render(t, mco) {
 			if res.GetKind() != "AddOnDeploymentConfig" {
 				continue
 			}
@@ -129,11 +131,11 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 		t.Fatal("no AddOnDeploymentConfig rendered")
 	}
 	// deployWhileOn applies the ADC the way the main reconcile does while right-sizing is on.
-	deployWhileOn := func() {
+	deployWhileOn := func(t testing.TB) {
 		t.Helper()
-		deploy(newMCO(true))
+		deploy(t, newMCO(true))
 	}
-	getADC := func() *addonv1beta1.AddOnDeploymentConfig {
+	getADC := func(t testing.TB) *addonv1beta1.AddOnDeploymentConfig {
 		t.Helper()
 		adc := &addonv1beta1.AddOnDeploymentConfig{}
 		require.NoError(t, c.Get(t.Context(), adcKey, adc))
@@ -141,9 +143,9 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 	}
 	// syncDisabled writes the RS variables like the analytics controller does: a typed
 	// Update under the operator's default field manager.
-	syncDisabled := func() {
+	syncDisabled := func(t testing.TB) {
 		t.Helper()
-		adc := getADC()
+		adc := getADC(t)
 		for i, v := range adc.Spec.CustomizedVariables {
 			if slices.Contains(rsKeys, v.Name) {
 				adc.Spec.CustomizedVariables[i].Value = "disabled"
@@ -151,11 +153,11 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 		}
 		require.NoError(t, c.Update(t.Context(), adc, client.FieldOwner(operatorconfig.MCOOperatorManagerName)))
 	}
-	refresh := func() *addonv1beta1.AddOnDeploymentConfig {
+	refresh := func(t testing.TB) *addonv1beta1.AddOnDeploymentConfig {
 		t.Helper()
 		mco := newMCO(false)
-		require.NoError(t, r.refreshKeptMCOAAddOnDeploymentConfig(t.Context(), mco, render(mco)))
-		return getADC()
+		require.NoError(t, r.refreshKeptMCOAAddOnDeploymentConfig(t.Context(), mco, render(t, mco)))
+		return getADC(t)
 	}
 	value := func(adc *addonv1beta1.AddOnDeploymentConfig, name string) string {
 		for _, v := range adc.Spec.CustomizedVariables {
@@ -165,7 +167,7 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 		}
 		return ""
 	}
-	assertRSValues := func(adc *addonv1beta1.AddOnDeploymentConfig, want string) {
+	assertRSValues := func(t testing.TB, adc *addonv1beta1.AddOnDeploymentConfig, want string) {
 		t.Helper()
 		for _, key := range rsKeys {
 			assert.Equal(t, want, value(adc, key), "ADC variable %s", key)
@@ -175,7 +177,7 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 		return slices.ContainsFunc(adc.ManagedFields, func(mf metav1.ManagedFieldsEntry) bool { return mf.Manager == manager })
 	}
 	// ownsValue reports whether the Apply entry of manager owns the value of the named variable.
-	ownsValue := func(adc *addonv1beta1.AddOnDeploymentConfig, manager, name string) bool {
+	ownsValue := func(t testing.TB, adc *addonv1beta1.AddOnDeploymentConfig, manager, name string) bool {
 		t.Helper()
 		item := fmt.Sprintf(`k:{"name":%q}`, name)
 		for _, mf := range adc.ManagedFields {
@@ -199,25 +201,25 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 		}
 		return out
 	}
-	deleteADC := func() {
+	deleteADC := func(t testing.TB) {
 		t.Helper()
 		adc := &addonv1beta1.AddOnDeploymentConfig{ObjectMeta: metav1.ObjectMeta{Name: adcKey.Name, Namespace: adcKey.Namespace}}
 		require.NoError(t, client.IgnoreNotFound(c.Delete(t.Context(), adc)))
 	}
 
 	t.Run("stale right-sizing-on apply after the analytics sync is reset", func(t *testing.T) {
-		defer deleteADC()
-		deployWhileOn()
-		syncDisabled()
+		defer deleteADC(t)
+		deployWhileOn(t)
+		syncDisabled(t)
 		// A reconcile that read the CR before right-sizing was turned off applies last.
-		deployWhileOn()
-		stale := getADC()
-		assertRSValues(stale, "enabled")
+		deployWhileOn(t)
+		stale := getADC(t)
+		assertRSValues(t, stale, "enabled")
 		require.True(t, hasManager(stale, operatorconfig.LegacyCleanerManagerName),
 			"the stale apply must take the deployer's legacy path, as on a hub")
 
-		adc := refresh()
-		assertRSValues(adc, "disabled")
+		adc := refresh(t)
+		assertRSValues(t, adc, "disabled")
 		assert.Equal(t, "true", value(adc, util.ADCKeyRightSizingDelegated))
 		require.Len(t, adc.OwnerReferences, 1, "the kept ADC must stay owned by the MCO CR")
 		assert.Equal(t, types.UID("mco-uid-adc-integration-test"), adc.OwnerReferences[0].UID)
@@ -225,27 +227,27 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 		// The refresh applies under the deploy loop's field manager, so that manager
 		// owns the right-sizing values again.
 		for _, key := range rsKeys {
-			assert.True(t, ownsValue(adc, crName, key), "%s must own the value of %s", crName, key)
+			assert.True(t, ownsValue(t, adc, crName, key), "%s must own the value of %s", crName, key)
 		}
 
 		// Later all-off reconciles change nothing, so the owned ADC sends no new events.
 		for range 2 {
-			assert.Equal(t, adc.ResourceVersion, refresh().ResourceVersion)
+			assert.Equal(t, adc.ResourceVersion, refresh(t).ResourceVersion)
 		}
 	})
 
 	t.Run("user changes to the kept ADC are not reset", func(t *testing.T) {
-		defer deleteADC()
-		deployWhileOn()
-		adc := getADC()
+		defer deleteADC(t)
+		deployWhileOn(t)
+		adc := getADC(t)
 		adc.Annotations = map[string]string{config.McoaObsAPIAnnotation: "true"}
 		adc.Spec.NodePlacement = &addonv1beta1.NodePlacement{NodeSelector: map[string]string{"node-role.kubernetes.io/infra": ""}}
 		adc.Spec.CustomizedVariables = append(adc.Spec.CustomizedVariables, addonv1beta1.CustomizedVariable{Name: "userVariable", Value: "kept"})
 		require.NoError(t, c.Update(t.Context(), adc, client.FieldOwner("kubectl-edit")))
-		syncDisabled()
+		syncDisabled(t)
 
-		adc = refresh()
-		assertRSValues(adc, "disabled")
+		adc = refresh(t)
+		assertRSValues(t, adc, "disabled")
 		assert.False(t, hasManager(adc, operatorconfig.LegacyCleanerManagerName),
 			"the refresh must not run the deployer's legacy migration")
 		assert.Equal(t, "true", adc.Annotations[config.McoaObsAPIAnnotation])
@@ -255,17 +257,17 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 	})
 
 	t.Run("variables of MCOA features that were on are dropped", func(t *testing.T) {
-		defer deleteADC()
+		defer deleteADC(t)
 		mco := newMCO(true)
 		mco.Spec.Capabilities.Platform.Metrics.Default.Enabled = ptr.To(true)
 		mco.Spec.Capabilities.Platform.Analytics.IncidentDetection.Enabled = true
-		deploy(mco)
-		seeded := names(getADC())
+		deploy(t, mco)
+		seeded := names(getADC(t))
 		require.Greater(t, len(seeded), len(rsKeys)+1, "the seed must hold MCOA feature variables, got %v", seeded)
 
 		// The kept ADC holds only what the all-off render holds.
-		adc := refresh()
+		adc := refresh(t)
 		assert.ElementsMatch(t, slices.Concat(rsKeys, []string{util.ADCKeyRightSizingDelegated}), names(adc))
-		assertRSValues(adc, "disabled")
+		assertRSValues(t, adc, "disabled")
 	})
 }
