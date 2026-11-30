@@ -544,6 +544,7 @@ func registerWriteHandlers(
 			http.Error(w, "client certificate required", http.StatusUnauthorized)
 			return
 		}
+		m.writeRequestsTotal.Add(1)
 		if err := validateRW1Headers(r); err != nil {
 			m.writeErrorsTotal.Add(1)
 			w.Header().Set("Accept", "application/x-protobuf;proto=prometheus.WriteRequest")
@@ -551,7 +552,6 @@ func registerWriteHandlers(
 			http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
 			return
 		}
-		m.writeRequestsTotal.Add(1)
 
 		err := protoparser.ParseStream(r, eng.FingerprintLabels(), maxRequestSize, func(wr *protoparser.WriteRequest) error {
 			eng.Ingest(wr.Timeseries)
@@ -580,19 +580,30 @@ func registerWriteHandlers(
 // (e.g. Remote Write 2.0 proto=io.prometheus.write.v2.Request) with HTTP 415 while remaining
 // tolerant of senders or proxies that omit optional headers.
 func validateRW1Headers(r *http.Request) error {
-	if enc := strings.TrimSpace(r.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "snappy") {
-		return fmt.Errorf("unsupported Content-Encoding %q: only snappy is supported", enc)
+	encValues := r.Header.Values("Content-Encoding")
+	if len(encValues) > 0 {
+		combined := strings.TrimSpace(strings.Join(encValues, ","))
+		if combined != "" && !strings.EqualFold(combined, "snappy") {
+			return fmt.Errorf("unsupported Content-Encoding %q: only snappy is supported", combined)
+		}
 	}
-	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
-		mediaType, params, err := mime.ParseMediaType(ct)
-		if err != nil {
-			return fmt.Errorf("invalid Content-Type %q: %w", ct, err)
-		}
-		if mediaType != "application/x-protobuf" {
-			return fmt.Errorf("unsupported Content-Type %q: only application/x-protobuf is supported", mediaType)
-		}
-		if protoParam := params["proto"]; protoParam != "" && protoParam != "prometheus.WriteRequest" {
-			return fmt.Errorf("unsupported protobuf message %q: only Remote Write v1 (prometheus.WriteRequest) is supported", protoParam)
+
+	ctValues := r.Header.Values("Content-Type")
+	if len(ctValues) > 1 {
+		return fmt.Errorf("multiple Content-Type header values are not supported")
+	}
+	if len(ctValues) == 1 {
+		if ct := strings.TrimSpace(ctValues[0]); ct != "" {
+			mediaType, params, err := mime.ParseMediaType(ct)
+			if err != nil {
+				return fmt.Errorf("invalid Content-Type %q: %w", ct, err)
+			}
+			if mediaType != "application/x-protobuf" {
+				return fmt.Errorf("unsupported Content-Type %q: only application/x-protobuf is supported", mediaType)
+			}
+			if protoParam, ok := params["proto"]; ok && protoParam != "prometheus.WriteRequest" {
+				return fmt.Errorf("unsupported protobuf message %q: only Remote Write v1 (prometheus.WriteRequest) is supported", protoParam)
+			}
 		}
 	}
 	return nil

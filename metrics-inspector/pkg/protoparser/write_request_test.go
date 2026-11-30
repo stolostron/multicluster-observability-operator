@@ -253,11 +253,28 @@ func TestParseStreamRW1ProtocolEdgeCases(t *testing.T) {
 		{
 			name: "Snappy framed stream rejected (RW 1.0 mandates block format)",
 			body: func() []byte {
+				raw, err := proto.Marshal(&prompb.WriteRequest{
+					Timeseries: []prompb.TimeSeries{
+						{
+							Labels:  histLabels,
+							Samples: []prompb.Sample{{Value: 1, Timestamp: 1700000000000}},
+						},
+					},
+				})
+				if err != nil {
+					t.Fatalf("proto.Marshal failed: %v", err)
+				}
 				var buf bytes.Buffer
 				w := snappy.NewBufferedWriter(&buf)
-				raw, _ := proto.Marshal(&prompb.WriteRequest{})
-				_, _ = w.Write(raw)
-				_ = w.Close()
+				if _, err := w.Write(raw); err != nil {
+					t.Fatalf("framed snappy Write failed: %v", err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("framed snappy Close failed: %v", err)
+				}
+				if buf.Len() == 0 {
+					t.Fatal("expected non-empty framed Snappy bytes")
+				}
 				return buf.Bytes()
 			}(),
 			wantErr: true,
