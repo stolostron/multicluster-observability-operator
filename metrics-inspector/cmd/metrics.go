@@ -26,7 +26,7 @@ var (
 	)
 	descWriteErrorsTotal = prometheus.NewDesc(
 		"cardinality_estimator_write_errors_total",
-		"Total number of Remote Write HTTP requests that failed parsing.",
+		"Total number of Remote Write HTTP requests that failed authentication, validation, or parsing.",
 		nil, nil,
 	)
 	descIngestedSeriesTotal = prometheus.NewDesc(

@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -788,7 +789,7 @@ streams:
 		return snappy.Encode(nil, pb)
 	}
 
-	validPayload := marshalSnappy(&prompb.WriteRequest{
+	validReq := &prompb.WriteRequest{
 		Timeseries: []prompb.TimeSeries{
 			{
 				Labels: []prompb.Label{
@@ -798,14 +799,25 @@ streams:
 				Samples: []prompb.Sample{{Value: 1, Timestamp: 1700000000000}},
 			},
 		},
-	})
+	}
+	validRaw, err := validReq.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal validReq failed: %v", err)
+	}
+	validPayload := snappy.Encode(nil, validRaw)
 
-	// Build a Snappy *framed* stream payload (RW 1.0 strictly mandates Snappy *block* format).
+	// Build a Snappy *framed* stream payload from a non-empty protobuf (RW 1.0 mandates Snappy *block* format).
 	var framedBuf bytes.Buffer
 	fw := snappy.NewBufferedWriter(&framedBuf)
-	validRaw, _ := (&prompb.WriteRequest{}).Marshal()
-	_, _ = fw.Write(validRaw)
-	_ = fw.Close()
+	if _, err := fw.Write(validRaw); err != nil {
+		t.Fatalf("framed snappy Write failed: %v", err)
+	}
+	if err := fw.Close(); err != nil {
+		t.Fatalf("framed snappy Close failed: %v", err)
+	}
+	if framedBuf.Len() == 0 {
+		t.Fatal("expected non-empty framed Snappy bytes")
+	}
 
 	oversizedPayload := marshalSnappy(&prompb.WriteRequest{
 		Timeseries: []prompb.TimeSeries{
@@ -822,7 +834,7 @@ streams:
 	tests := []struct {
 		name           string
 		method         string
-		headers        map[string]string
+		headers        map[string][]string
 		body           []byte
 		wantStatus     int
 		wantAcceptHdrs bool
@@ -835,10 +847,10 @@ streams:
 		{
 			name:   "standard RW 1.0 headers accepted with 204",
 			method: http.MethodPost,
-			headers: map[string]string{
-				"Content-Encoding":                  "snappy",
-				"Content-Type":                      "application/x-protobuf",
-				"X-Prometheus-Remote-Write-Version": "0.1.0",
+			headers: map[string][]string{
+				"Content-Encoding":                  {"snappy"},
+				"Content-Type":                      {"application/x-protobuf"},
+				"X-Prometheus-Remote-Write-Version": {"0.1.0"},
 			},
 			body:       validPayload,
 			wantStatus: http.StatusNoContent,
@@ -846,9 +858,9 @@ streams:
 		{
 			name:   "explicit RW 1.0 proto parameter accepted with 204",
 			method: http.MethodPost,
-			headers: map[string]string{
-				"Content-Encoding": "snappy",
-				"Content-Type":     "application/x-protobuf;proto=prometheus.WriteRequest",
+			headers: map[string][]string{
+				"Content-Encoding": {"snappy"},
+				"Content-Type":     {"application/x-protobuf;proto=prometheus.WriteRequest"},
 			},
 			body:       validPayload,
 			wantStatus: http.StatusNoContent,
@@ -856,9 +868,9 @@ streams:
 		{
 			name:   "empty WriteRequest accepted with 204",
 			method: http.MethodPost,
-			headers: map[string]string{
-				"Content-Encoding": "snappy",
-				"Content-Type":     "application/x-protobuf",
+			headers: map[string][]string{
+				"Content-Encoding": {"snappy"},
+				"Content-Type":     {"application/x-protobuf"},
 			},
 			body:       marshalSnappy(&prompb.WriteRequest{}),
 			wantStatus: http.StatusNoContent,
@@ -866,9 +878,9 @@ streams:
 		{
 			name:   "metadata-only WriteRequest accepted with 204",
 			method: http.MethodPost,
-			headers: map[string]string{
-				"Content-Encoding": "snappy",
-				"Content-Type":     "application/x-protobuf",
+			headers: map[string][]string{
+				"Content-Encoding": {"snappy"},
+				"Content-Type":     {"application/x-protobuf"},
 			},
 			body: marshalSnappy(&prompb.WriteRequest{
 				Metadata: []prompb.MetricMetadata{
@@ -880,11 +892,44 @@ streams:
 		{
 			name:   "RW 2.0 Content-Type rejected with 415 and Accept headers",
 			method: http.MethodPost,
-			headers: map[string]string{
-				"Content-Encoding":                  "snappy",
-				"Content-Type":                      "application/x-protobuf;proto=io.prometheus.write.v2.Request",
-				"X-Prometheus-Remote-Write-Version": "2.0.0",
-				remotewrite.DefaultTenantHeader:     "should-not-apply",
+			headers: map[string][]string{
+				"Content-Encoding":                  {"snappy"},
+				"Content-Type":                      {"application/x-protobuf;proto=io.prometheus.write.v2.Request"},
+				"X-Prometheus-Remote-Write-Version": {"2.0.0"},
+				remotewrite.DefaultTenantHeader:     {"should-not-apply"},
+			},
+			body:           validPayload,
+			wantStatus:     http.StatusUnsupportedMediaType,
+			wantAcceptHdrs: true,
+		},
+		{
+			name:   "empty proto parameter rejected with 415",
+			method: http.MethodPost,
+			headers: map[string][]string{
+				"Content-Encoding": {"snappy"},
+				"Content-Type":     {`application/x-protobuf;proto=""`},
+			},
+			body:           validPayload,
+			wantStatus:     http.StatusUnsupportedMediaType,
+			wantAcceptHdrs: true,
+		},
+		{
+			name:   "multiple Content-Encoding header lines rejected with 415",
+			method: http.MethodPost,
+			headers: map[string][]string{
+				"Content-Encoding": {"snappy", "zstd"},
+				"Content-Type":     {"application/x-protobuf"},
+			},
+			body:           validPayload,
+			wantStatus:     http.StatusUnsupportedMediaType,
+			wantAcceptHdrs: true,
+		},
+		{
+			name:   "multiple Content-Type header lines rejected with 415",
+			method: http.MethodPost,
+			headers: map[string][]string{
+				"Content-Encoding": {"snappy"},
+				"Content-Type":     {"application/x-protobuf", "application/x-protobuf;proto=io.prometheus.write.v2.Request"},
 			},
 			body:           validPayload,
 			wantStatus:     http.StatusUnsupportedMediaType,
@@ -893,9 +938,9 @@ streams:
 		{
 			name:   "unsupported zstd Content-Encoding rejected with 415",
 			method: http.MethodPost,
-			headers: map[string]string{
-				"Content-Encoding": "zstd",
-				"Content-Type":     "application/x-protobuf",
+			headers: map[string][]string{
+				"Content-Encoding": {"zstd"},
+				"Content-Type":     {"application/x-protobuf"},
 			},
 			body:           validPayload,
 			wantStatus:     http.StatusUnsupportedMediaType,
@@ -904,9 +949,9 @@ streams:
 		{
 			name:   "unsupported JSON Content-Type rejected with 415",
 			method: http.MethodPost,
-			headers: map[string]string{
-				"Content-Encoding": "snappy",
-				"Content-Type":     "application/json",
+			headers: map[string][]string{
+				"Content-Encoding": {"snappy"},
+				"Content-Type":     {"application/json"},
 			},
 			body:           validPayload,
 			wantStatus:     http.StatusUnsupportedMediaType,
@@ -915,9 +960,9 @@ streams:
 		{
 			name:   "Snappy framed format rejected with 400 (RW 1.0 requires block format)",
 			method: http.MethodPost,
-			headers: map[string]string{
-				"Content-Encoding": "snappy",
-				"Content-Type":     "application/x-protobuf",
+			headers: map[string][]string{
+				"Content-Encoding": {"snappy"},
+				"Content-Type":     {"application/x-protobuf"},
 			},
 			body:       framedBuf.Bytes(),
 			wantStatus: http.StatusBadRequest,
@@ -925,9 +970,9 @@ streams:
 		{
 			name:   "corrupt Snappy rejected with 400",
 			method: http.MethodPost,
-			headers: map[string]string{
-				"Content-Encoding": "snappy",
-				"Content-Type":     "application/x-protobuf",
+			headers: map[string][]string{
+				"Content-Encoding": {"snappy"},
+				"Content-Type":     {"application/x-protobuf"},
 			},
 			body:       []byte{0xff, 0xff, 0xff, 0xff},
 			wantStatus: http.StatusBadRequest,
@@ -935,9 +980,9 @@ streams:
 		{
 			name:   "oversized payload rejected with 400",
 			method: http.MethodPost,
-			headers: map[string]string{
-				"Content-Encoding": "snappy",
-				"Content-Type":     "application/x-protobuf",
+			headers: map[string][]string{
+				"Content-Encoding": {"snappy"},
+				"Content-Type":     {"application/x-protobuf"},
 			},
 			body:       oversizedPayload,
 			wantStatus: http.StatusBadRequest,
@@ -950,8 +995,10 @@ streams:
 			if err != nil {
 				t.Fatalf("NewRequest failed: %v", err)
 			}
-			for k, v := range tc.headers {
-				req.Header.Set(k, v)
+			for k, vals := range tc.headers {
+				for _, v := range vals {
+					req.Header.Add(k, v)
+				}
 			}
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
@@ -963,8 +1010,12 @@ streams:
 				t.Fatalf("status = %d, want %d (body=%q)", resp.StatusCode, tc.wantStatus, string(body))
 			}
 			if tc.wantAcceptHdrs {
-				if got := resp.Header.Get("Accept"); !strings.Contains(got, "prometheus.WriteRequest") {
-					t.Errorf("Accept header = %q, want prometheus.WriteRequest", got)
+				mediaType, params, err := mime.ParseMediaType(resp.Header.Get("Accept"))
+				if err != nil {
+					t.Fatalf("failed to parse Accept header %q: %v", resp.Header.Get("Accept"), err)
+				}
+				if mediaType != "application/x-protobuf" || params["proto"] != "prometheus.WriteRequest" {
+					t.Errorf("Accept header = (%q, %v), want (application/x-protobuf, proto=prometheus.WriteRequest)", mediaType, params)
 				}
 				if got := resp.Header.Get("Accept-Encoding"); got != "snappy" {
 					t.Errorf("Accept-Encoding header = %q, want snappy", got)
@@ -975,5 +1026,12 @@ streams:
 
 	if got := pusher.TenantID(); got != "default-tenant" {
 		t.Errorf("rejected 415 request mutated pusher tenant to %q, want default-tenant", got)
+	}
+	// Verify all POST requests (4 accepted + 6 rejected with 415 + 3 rejected with 400 = 13) were counted.
+	if got := metrics.writeRequestsTotal.Load(); got != 13 {
+		t.Errorf("writeRequestsTotal = %d, want 13", got)
+	}
+	if got := metrics.writeErrorsTotal.Load(); got != 9 {
+		t.Errorf("writeErrorsTotal = %d, want 9", got)
 	}
 }
