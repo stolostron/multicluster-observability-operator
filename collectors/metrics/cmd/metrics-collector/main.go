@@ -497,6 +497,10 @@ func initShardedConfigs(o *Options, agent Agent) ([]*forwarder.Config, error) {
 
 	var transformer metricfamily.MultiTransformer
 
+	transformer.WithFunc(func() metricfamily.Transformer {
+		return metricfamily.TransformerFunc(metricfamily.RestoreCDIPVCNamespace)
+	})
+
 	if len(o.Labels) > 0 {
 		transformer.WithFunc(func() metricfamily.Transformer {
 			return metricfamily.NewLabel(o.Labels, nil)
