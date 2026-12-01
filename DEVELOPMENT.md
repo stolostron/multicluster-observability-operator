@@ -40,7 +40,7 @@ go build -o bin/grafana-dashboard-loader loaders/dashboards/cmd/main.go
 ## Building container images
 
 Each of the five components built from this repo has a `Dockerfile.dev` that uses only
-publicly available base images (`golang:1.25` builder, `ubi9/ubi-minimal` runtime) and
+publicly available base images (`golang:1.26.9` builder, `ubi9/ubi-minimal` runtime) and
 requires no registry authentication.
 
 All builds must be run from the **repository root** because the Go module and shared
