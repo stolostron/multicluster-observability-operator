@@ -461,21 +461,91 @@ func TestReconcile_MigrationSetsFlag(t *testing.T) {
 		}
 	}
 
-	// Verify ADC was synced with delegation enabled
+	// The main controller writes the ADC variables, not this reconcile.
 	updatedADC := &addonv1beta1.AddOnDeploymentConfig{}
 	require.NoError(t, c.Get(context.TODO(), types.NamespacedName{
 		Name:      config.MultiClusterObservabilityAddon,
 		Namespace: config.GetDefaultNamespace(),
 	}, updatedADC))
-	adcVars := make(map[string]string)
-	for _, cv := range updatedADC.Spec.CustomizedVariables {
-		adcVars[cv.Name] = cv.Value
+	require.Empty(t, updatedADC.Spec.CustomizedVariables)
+}
+
+// TestReconcile_LeavesADCRightSizingVariablesToMainController checks that the reconcile never
+// writes the ADC right-sizing variables, also with a stale cache.
+func TestReconcile_LeavesADCRightSizingVariablesToMainController(t *testing.T) {
+	tests := []struct {
+		name       string
+		workload   bool
+		otherMCOA  bool
+		noPlatform bool
+	}{
+		{name: "workload right-sizing on: the main controller deploys the ADC", workload: true},
+		{name: "right-sizing off, incident detection on: the main controller deploys the ADC", otherMCOA: true},
+		{name: "right-sizing and MCOA off: the main controller refreshes the kept ADC"},
+		{name: "stale cache without a platform block: still left to the main controller", noPlatform: true},
 	}
-	require.Equal(t, "true", adcVars[util.ADCKeyRightSizingDelegated])
-	require.Equal(t, "enabled", adcVars[util.ADCKeyPlatformNamespaceRightSizing])
-	require.Equal(t, "enabled", adcVars[util.ADCKeyPlatformVirtualizationRightSizing])
-	require.Equal(t, "enabled", adcVars[util.ADCKeyPlatformWorkloadRightSizing])
-	require.Equal(t, "enabled", adcVars[util.ADCKeyPlatformPodRightSizing])
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := map[string]bool{
+				"namespaceRightSizingRecommendation":      false,
+				"virtualizationRightSizingRecommendation": false,
+				"workloadRightSizingRecommendation":       tc.workload,
+				"podRightSizingRecommendation":            false,
+			}
+			mco := &mcov1beta2.MultiClusterObservability{
+				ObjectMeta: metav1.ObjectMeta{Name: "observability", Finalizers: []string{analyticsFinalizer}},
+			}
+			if !tc.noPlatform {
+				mco.Spec.Capabilities = &mcov1beta2.CapabilitiesSpec{Platform: &mcov1beta2.PlatformCapabilitiesSpec{
+					Metrics: mcov1beta2.PlatformMetricsSpec{Default: mcov1beta2.PlatformMetricsDefaultSpec{Enabled: ptr.To(false)}},
+					Analytics: mcov1beta2.PlatformAnalyticsSpec{
+						WorkloadRightSizingRecommendation: mcov1beta2.PlatformRightSizingRecommendationSpec{Enabled: tc.workload},
+						IncidentDetection:                 mcov1beta2.PlatformIncidentDetectionSpec{Enabled: tc.otherMCOA},
+					},
+				}}
+			}
+			stale := []addonv1beta1.CustomizedVariable{
+				{Name: util.ADCKeyRightSizingDelegated, Value: "true"},
+				{Name: util.ADCKeyPlatformNamespaceRightSizing, Value: "enabled"},
+				{Name: util.ADCKeyPlatformVirtualizationRightSizing, Value: "enabled"},
+				{Name: util.ADCKeyPlatformWorkloadRightSizing, Value: "enabled"},
+				{Name: util.ADCKeyPlatformPodRightSizing, Value: "enabled"},
+			}
+			adc := &addonv1beta1.AddOnDeploymentConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: config.MultiClusterObservabilityAddon, Namespace: config.GetDefaultNamespace()},
+				Spec:       addonv1beta1.AddOnDeploymentConfigSpec{CustomizedVariables: stale},
+			}
+			c := fake.NewClientBuilder().WithScheme(setupTestScheme(t)).WithObjects(mco, adc).WithInterceptorFuncs(interceptor.Funcs{
+				// The fake client drops explicit false flags (omitempty); the API server keeps them.
+				// Without a platform block this stands for a stale typed cache.
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := cl.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if u, ok := obj.(*unstructured.Unstructured); ok && u.GetKind() == mcoGVK.Kind {
+						for field, on := range flags {
+							if err := unstructured.SetNestedField(u.Object, on, "spec", "capabilities", "platform", "analytics", field, "enabled"); err != nil {
+								return err
+							}
+						}
+					}
+					return nil
+				},
+			}).Build()
+			key := types.NamespacedName{Name: adc.Name, Namespace: adc.Namespace}
+			before := &addonv1beta1.AddOnDeploymentConfig{}
+			require.NoError(t, c.Get(t.Context(), key, before))
+
+			r := &AnalyticsReconciler{Client: c, Log: ctrl.Log.WithName("test")}
+			_, err := r.Reconcile(t.Context(), ctrl.Request{})
+			require.NoError(t, err)
+
+			after := &addonv1beta1.AddOnDeploymentConfig{}
+			require.NoError(t, c.Get(t.Context(), key, after))
+			require.Equal(t, before.ResourceVersion, after.ResourceVersion, "the ADC must be left to the main controller")
+			require.Equal(t, stale, after.Spec.CustomizedVariables)
+		})
+	}
 }
 
 func TestSyncRightSizingStateToADC_DelegatingEnabled(t *testing.T) {

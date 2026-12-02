@@ -28,6 +28,7 @@ import (
 	mcoshared "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/shared"
 	oav1beta1 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta1"
 	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
+	rsutility "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/analytics/rightsizing/rs-utility"
 	mcostatusctrl "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/status"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/config"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/rendering"
@@ -856,6 +857,7 @@ func TestImageReplaceForMCO(t *testing.T) {
 	require.NoError(t, routev1.Install(s))
 	require.NoError(t, oauthv1.AddToScheme(s))
 	require.NoError(t, clusterv1.Install(s))
+	require.NoError(t, clusterv1beta1.Install(s))
 	require.NoError(t, policyv1.AddToScheme(s))
 	require.NoError(t, addonv1beta1.Install(s))
 	require.NoError(t, workv1.Install(s))
@@ -2027,6 +2029,8 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 		expectADC  bool
 		// expectRSValue is the value of every RS variable in the kept ADC.
 		expectRSValue string
+		// rsOn turns namespace right-sizing on, so MCOA stays.
+		rsOn bool
 	}{
 		{
 			name: "ADC preserved when right-sizing configured but all features disabled",
@@ -2049,8 +2053,7 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 		},
 		{
 			name: "stale RS variables in the kept ADC are reset to disabled",
-			// An earlier reconcile rendered the ADC while right-sizing was on and
-			// applied it after the analytics controller synced "disabled".
+			// A pass that read the CR before right-sizing went off left "enabled".
 			capabilities:  rightSizingConfiguredAllOff(),
 			enableMetrics: true,
 			seedADC:       true,
@@ -2098,6 +2101,13 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			seedRSValue:   "enabled",
 			failADCGet:    true,
 		},
+		{
+			name: "right-sizing ConfigMaps are kept while right-sizing is on",
+			// MCOA stays, and it deletes the ConfigMaps of the kinds that are off.
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			rsOn:          true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2106,6 +2116,9 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			tlstesting.NewFakeTLSClientBuilder().Build(t)
 
 			mco := newMCO(tt.capabilities, tt.enableMetrics)
+			if tt.rsOn {
+				mco.Spec.Capabilities.Platform.Analytics.NamespaceRightSizingRecommendation.Enabled = true
+			}
 
 			// Seed the ADC exactly as the operator deploys it: rendered from
 			// manifests/base/multicluster-observability-addon (v1alpha1 GVK) and
@@ -2165,6 +2178,17 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 					Data: map[string]string{"client-ca-file": "test"},
 				},
 				newStorageClass("gp2", true),
+				// MCOA's right-sizing ConfigMap, and a ConfigMap without the right-sizing label.
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "rs-namespace-config",
+						Namespace: namespace,
+						Labels:    map[string]string{rsutility.RSManagedByLabel: rsutility.RSManagedByValue},
+					},
+				},
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: "unrelated-config", Namespace: namespace},
+				},
 			}
 			if tt.blockTeardown {
 				objs = append(objs, &addonv1beta1.ManagedClusterAddOn{
@@ -2233,10 +2257,27 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: name}}
 
 			result, err := r.Reconcile(t.Context(), req)
+			if tt.rsOn {
+				require.NoError(t, err)
+				assert.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: "rs-namespace-config", Namespace: namespace}, &corev1.ConfigMap{}),
+					"the right-sizing ConfigMap must be kept while right-sizing is on")
+				return
+			}
 
 			cmaErr := cl.Get(t.Context(), types.NamespacedName{Name: config.MultiClusterObservabilityAddon},
 				&addonv1beta1.ClusterManagementAddOn{})
 			assert.True(t, errors.IsNotFound(cmaErr), "the teardown must delete the MCOA ClusterManagementAddOn, got %v", cmaErr)
+
+			// The right-sizing ConfigMaps go only once the teardown is done.
+			rsCMErr := cl.Get(t.Context(), types.NamespacedName{Name: "rs-namespace-config", Namespace: namespace}, &corev1.ConfigMap{})
+			if tt.blockTeardown || tt.failADCGet {
+				assert.NoError(t, rsCMErr, "the right-sizing ConfigMap must stay until the teardown is done")
+			} else {
+				assert.True(t, errors.IsNotFound(rsCMErr), "the right-sizing ConfigMap must be deleted, got %v", rsCMErr)
+			}
+			assert.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: "unrelated-config", Namespace: namespace}, &corev1.ConfigMap{}),
+				"a ConfigMap without the right-sizing label must be kept")
+
 			if tt.failADCGet {
 				require.Error(t, err)
 				assert.True(t, errors.IsServiceUnavailable(err), "Reconcile must return the ADC read error, got %v", err)

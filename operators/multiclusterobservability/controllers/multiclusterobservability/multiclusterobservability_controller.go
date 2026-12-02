@@ -23,6 +23,7 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	monitoringv1alpha1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1alpha1"
 	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
+	rsutility "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/analytics/rightsizing/rs-utility"
 	placementctrl "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/placementrule"
 	certctrl "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/certificates"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/config"
@@ -367,13 +368,8 @@ func (r *MultiClusterObservabilityReconciler) Reconcile(ctx context.Context, req
 			return ctrl.Result{}, fmt.Errorf("failed to list MCOA resources in namespace %s: %w", namespace, err)
 		}
 
-		// Refresh the kept AddOnDeploymentConfig on every pass, also while the teardown
-		// is still running. A reconcile that rendered the ADC while right-sizing was
-		// still on can apply its stale "enabled" variables after the analytics
-		// controller synced "disabled", and the analytics controller syncs again only
-		// on the next CR change. The reconcile queued by the CR change, or by that late
-		// write to the owned ADC, runs after it and resets the variables from the
-		// current CR.
+		// Refresh the kept ADC on every pass, also during the teardown. Only this controller writes its
+		// RS variables, and a pass that read the CR before right-sizing went off may have left "enabled".
 		if rendering.RightSizingConfigured(instance) {
 			if err := r.refreshKeptMCOAAddOnDeploymentConfig(ctx, instance, mcoaResources); err != nil {
 				return ctrl.Result{}, err
@@ -383,14 +379,18 @@ func (r *MultiClusterObservabilityReconciler) Reconcile(ctx context.Context, req
 			return res, nil
 		}
 
+		// MCOA's own delete of the rs-*-config ConfigMaps needs the CMA, which is gone now.
+		if err := rsutility.CleanupRSResourcesByLabel(ctx, r.Client); err != nil {
+			return ctrl.Result{}, fmt.Errorf("rs - failed to cleanup right-sizing resources: %w", err)
+		}
+
 		for _, res := range mcoaResources {
 			// Keep the AddOnDeploymentConfig when right-sizing has been configured
-			// (even with all RS features disabled): its RS variables carry explicit
-			// "disabled" values, synced by the analytics controller and refreshed above
-			// (MCOA auto-enables right-sizing when the variables are absent, so deleting
-			// the ADC would fail open), and the ADC is GC'd with the MCO CR via its
-			// ownerReference. Never-configured installs (Capabilities.Platform == nil)
-			// still get full cleanup.
+			// (even with all RS features disabled): the refresh above sets its
+			// RS variables to explicit "disabled" values (MCOA auto-enables right-sizing
+			// when the variables are absent, so deleting the ADC would fail open), and
+			// the ADC is GC'd with the MCO CR via its ownerReference. Never-configured
+			// installs (Capabilities.Platform == nil) still get full cleanup.
 			if res.GetKind() == "AddOnDeploymentConfig" && rendering.RightSizingConfigured(instance) {
 				continue
 			}
@@ -1333,12 +1333,8 @@ func (r *MultiClusterObservabilityReconciler) refreshKeptMCOAAddOnDeploymentConf
 		if err := controllerutil.SetControllerReference(instance, res, r.Scheme); err != nil {
 			return fmt.Errorf("failed to set the controller reference on %s %s/%s: %w", res.GetKind(), res.GetNamespace(), res.GetName(), err)
 		}
-		// Apply directly, not through the deployer. The deployer reads the analytics
-		// controller's Update of the RS variables as legacy ownership, and its migration
-		// then resets user changes to the ADC, such as the mcoa-obs-api annotation or the
-		// node placement. ForceOwnership takes over the fields this apply sets; a field
-		// that only a legacy manager owns stays until the next deploy with MCOA on runs
-		// the migration.
+		// Apply directly, not through the deployer: an RS variable Update left by an older analytics
+		// controller reads there as legacy ownership, and its migration resets user changes to the ADC.
 		if err := r.Client.Apply(ctx, client.ApplyConfigurationFromUnstructured(res), client.ForceOwnership,
 			client.FieldOwner(config.GetMonitoringCRName())); err != nil {
 			return fmt.Errorf("failed to refresh %s %s/%s: %w", res.GetKind(), res.GetNamespace(), res.GetName(), err)

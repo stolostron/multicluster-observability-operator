@@ -40,8 +40,8 @@ import (
 
 // TestIntegrationRefreshKeptADC checks the refresh of the kept AddOnDeploymentConfig
 // against a real API server. The fake client cannot cover it: it does not track
-// managedFields like the API server, so the analytics controller's Update never sends
-// the deployer down its legacy-ownership path there.
+// managedFields like the API server, so an older analytics controller's Update never
+// sends the deployer down its legacy-ownership path there.
 func TestIntegrationRefreshKeptADC(t *testing.T) {
 	// Use the templates path of the other integration tests: the template renderer
 	// reads it only once per test binary.
@@ -141,7 +141,7 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 		require.NoError(t, c.Get(t.Context(), adcKey, adc))
 		return adc
 	}
-	// syncDisabled writes the RS variables like the analytics controller does: a typed
+	// syncDisabled writes the RS variables like older analytics controllers did: a typed
 	// Update under the operator's default field manager.
 	syncDisabled := func(t testing.TB) {
 		t.Helper()
@@ -207,7 +207,7 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 		require.NoError(t, client.IgnoreNotFound(c.Delete(t.Context(), adc)))
 	}
 
-	t.Run("stale right-sizing-on apply after the analytics sync is reset", func(t *testing.T) {
+	t.Run("stale right-sizing-on apply after a legacy analytics sync is reset", func(t *testing.T) {
 		defer deleteADC(t)
 		deployWhileOn(t)
 		syncDisabled(t)
@@ -216,7 +216,7 @@ func TestIntegrationRefreshKeptADC(t *testing.T) {
 		stale := getADC(t)
 		assertRSValues(t, stale, "enabled")
 		require.True(t, hasManager(stale, operatorconfig.LegacyCleanerManagerName),
-			"the stale apply must take the deployer's legacy path, as on a hub")
+			"the stale apply must take the deployer's legacy path, as on an upgraded hub")
 
 		adc := refresh(t)
 		assertRSValues(t, adc, "disabled")

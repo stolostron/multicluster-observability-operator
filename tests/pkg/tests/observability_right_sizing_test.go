@@ -169,6 +169,9 @@ func waitForRightSizingState(ctx context.Context, client dynamic.Interface, flag
 			if err := checkRightSizingManagerStopped(ctx, client); err != nil {
 				return err
 			}
+			if err := utils.VerifyRSResourcesCleanedUp(ctx, client); err != nil {
+				return err
+			}
 		}
 		var incidentDetection, metricsUI bool
 		if capabilities := instance.Spec.Capabilities; capabilities != nil && capabilities.Platform != nil {

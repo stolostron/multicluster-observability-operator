@@ -162,11 +162,7 @@ func (r *AnalyticsReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		r.migrationDone = true
 	}
 
-	// Sync MCO CR's right-sizing state to ADC so MCOA knows what to deploy.
-	if err := r.syncRightSizingStateToADC(ctx, instance, true, reqLogger); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to sync RS state to ADC for MCOA: %w", err)
-	}
-
+	// The main controller writes the ADC right-sizing variables; a second writer here flaps the ADC.
 	return ctrl.Result{}, nil
 }
 
