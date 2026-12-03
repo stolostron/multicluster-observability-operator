@@ -5,7 +5,7 @@ Operator and its companion components.
 
 ## Prerequisites
 
-- Go 1.25 (see `go.mod` for the exact version)
+- Go 1.26.9+ (see `go.mod` for the exact version)
 - `podman` or `docker` for container image builds
 - `kubectl` / `oc` for cluster interaction
 - `kustomize` for manifest generation
