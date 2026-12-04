@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 
-	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -19,13 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// ComponentType represents the type of right-sizing component
-type ComponentType string
-
 const (
-	ComponentTypeNamespace      ComponentType = "namespace"
-	ComponentTypeVirtualization ComponentType = "virtualization"
-
 	// RSManagedByLabel is applied to all RS resources for label-based discovery during cleanup.
 	RSManagedByLabel = "observability.open-cluster-management.io/managed-by"
 	RSManagedByValue = "analytics-rightsizing"
@@ -41,28 +34,7 @@ const (
 	legacyVirtPlacementBindingName = "rs-virt-policyset-binding"
 )
 
-// GetComponentConfig extracts the configuration for a specific component type from MCO
-func GetComponentConfig(mco *mcov1beta2.MultiClusterObservability, componentType ComponentType) (bool, string, error) {
-	if !IsPlatformFeatureConfigured(mco) {
-		return false, "", nil
-	}
-
-	switch componentType {
-	case ComponentTypeNamespace:
-		enabled := mco.Spec.Capabilities.Platform.Analytics.NamespaceRightSizingRecommendation.Enabled
-		binding := mco.Spec.Capabilities.Platform.Analytics.NamespaceRightSizingRecommendation.NamespaceBinding
-		return enabled, binding, nil
-	case ComponentTypeVirtualization:
-		enabled := mco.Spec.Capabilities.Platform.Analytics.VirtualizationRightSizingRecommendation.Enabled
-		binding := mco.Spec.Capabilities.Platform.Analytics.VirtualizationRightSizingRecommendation.NamespaceBinding
-		return enabled, binding, nil
-	default:
-		return false, "", fmt.Errorf("unknown component type: %s", componentType)
-	}
-}
-
 // CleanupRSResourcesByLabel deletes all right-sizing resources across namespaces using the managed-by label.
-// This catches resources that may have been created in a different namespace due to NamespaceBinding changes.
 // ConfigMaps are included — use this only in full deletion (MCO CR deleted).
 func CleanupRSResourcesByLabel(ctx context.Context, c client.Client) error {
 	log.Info("rs - label-based cleanup of all right-sizing resources")
@@ -196,19 +168,19 @@ func CleanupLegacyPolicyResourcesByLabel(ctx context.Context, c client.Client) e
 	return errors.Join(errs...)
 }
 
-// CleanupLegacyPolicyResourcesByName deletes Policy, PlacementBinding, and Placement resources
-// by their well-known pre-GA names. This handles 2.16 resources that may not have RS labels.
-// ConfigMaps are NOT deleted. NotFound and CRD-missing errors are silently ignored.
-func CleanupLegacyPolicyResourcesByName(ctx context.Context, c client.Client, nsNamespace, virtNamespace string) error {
-	log.Info("rs - name-based cleanup of legacy Policy resources", "nsNamespace", nsNamespace, "virtNamespace", virtNamespace)
+// CleanupLegacyPolicyResourcesByName deletes unlabeled pre-GA Policy, PlacementBinding, and Placement
+// resources from the historical right-sizing namespace. ConfigMaps are not deleted.
+// NotFound and CRD-missing errors are ignored.
+func CleanupLegacyPolicyResourcesByName(ctx context.Context, c client.Client) error {
+	log.Info("rs - name-based cleanup of legacy Policy resources", "namespace", DefaultNamespace)
 
 	resources := []client.Object{
-		&policyv1.Policy{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPolicyName, Namespace: nsNamespace}},
-		&policyv1.PlacementBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPlacementBindingName, Namespace: nsNamespace}},
-		&clusterv1beta1.Placement{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPlacementName, Namespace: nsNamespace}},
-		&policyv1.Policy{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPolicyName, Namespace: virtNamespace}},
-		&policyv1.PlacementBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPlacementBindingName, Namespace: virtNamespace}},
-		&clusterv1beta1.Placement{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPlacementName, Namespace: virtNamespace}},
+		&policyv1.Policy{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPolicyName, Namespace: DefaultNamespace}},
+		&policyv1.PlacementBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPlacementBindingName, Namespace: DefaultNamespace}},
+		&clusterv1beta1.Placement{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPlacementName, Namespace: DefaultNamespace}},
+		&policyv1.Policy{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPolicyName, Namespace: DefaultNamespace}},
+		&policyv1.PlacementBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPlacementBindingName, Namespace: DefaultNamespace}},
+		&clusterv1beta1.Placement{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPlacementName, Namespace: DefaultNamespace}},
 	}
 
 	var errs []error

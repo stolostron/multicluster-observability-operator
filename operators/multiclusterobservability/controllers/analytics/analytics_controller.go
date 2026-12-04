@@ -109,7 +109,7 @@ func (r *AnalyticsReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			reqLogger.Error(err, "rs - failed to re-sync disabled state before cleanup, ADC may already be deleted")
 		}
 
-		if err := rightsizingctrl.CleanupRightSizingResources(ctx, r.Client, instance); err != nil {
+		if err := rightsizingctrl.CleanupRightSizingResources(ctx, r.Client); err != nil {
 			return ctrl.Result{}, fmt.Errorf("rs - failed to cleanup right-sizing resources: %w", err)
 		}
 		instanceCopy := instance.DeepCopy()
@@ -156,7 +156,7 @@ func (r *AnalyticsReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	reqLogger.Info("rs - right-sizing handled by MCOA (ManifestWork-based)")
 	if !r.migrationDone {
 		reqLogger.Info("rs - running one-time legacy Policy resource cleanup for upgrade migration")
-		if err := rightsizingctrl.CleanupLegacyPolicyResources(ctx, r.Client, instance); err != nil {
+		if err := rightsizingctrl.CleanupLegacyPolicyResources(ctx, r.Client); err != nil {
 			return ctrl.Result{}, fmt.Errorf("rs - failed to cleanup legacy Policy resources: %w", err)
 		}
 		r.migrationDone = true
