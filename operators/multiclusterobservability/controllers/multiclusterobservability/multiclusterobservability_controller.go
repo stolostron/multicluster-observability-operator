@@ -352,7 +352,17 @@ func (r *MultiClusterObservabilityReconciler) Reconcile(ctx context.Context, req
 		}
 	}
 
-	if !rendering.MCOAEnabled(instance) && !rendering.RightSizingEnabled(instance) {
+	mcoaOff := !rendering.MCOAEnabled(instance) && !rendering.RightSizingEnabled(instance)
+	if mcoaOff && rendering.RightSizingConfigured(instance) {
+		// The typed CR reads an omitted RS flag as false until the cache has the default analytics
+		// persists, so the stored CR decides; otherwise that window tears MCOA down.
+		rsOn, err := r.storedRightSizingEnabled(ctx, instance.GetName())
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		mcoaOff = !rsOn
+	}
+	if mcoaOff {
 		// Explicitly delete the CMA so the addon framework cleans up ManagedClusterAddons
 		// and ManifestWorks on spokes. MCOAResources() skips CMA when DisableCMAORender
 		// is set (to preserve user annotations during normal operation), but during cleanup
@@ -379,9 +389,12 @@ func (r *MultiClusterObservabilityReconciler) Reconcile(ctx context.Context, req
 			return res, nil
 		}
 
-		// MCOA's own delete of the rs-*-config ConfigMaps needs the CMA, which is gone now.
-		if err := rsutility.CleanupRSResourcesByLabel(ctx, r.Client); err != nil {
-			return ctrl.Result{}, fmt.Errorf("rs - failed to cleanup right-sizing resources: %w", err)
+		// MCOA's own delete of the rs-*-config ConfigMaps needs the CMA, which is gone now. Without a
+		// platform block the defaults turn right-sizing back on, so they stay.
+		if rendering.RightSizingConfigured(instance) {
+			if err := rsutility.CleanupRSResourcesByLabel(ctx, r.Client); err != nil {
+				return ctrl.Result{}, fmt.Errorf("rs - failed to cleanup right-sizing resources: %w", err)
+			}
 		}
 
 		for _, res := range mcoaResources {
@@ -1302,6 +1315,18 @@ func syncMCOACMAGrafanaLink(
 	}
 
 	return nil
+}
+
+// storedRightSizingEnabled reports whether any RS flag is on in the MCO CR read from the API server
+// (unstructured reads skip the cache), with omitted flags at their defaults.
+func (r *MultiClusterObservabilityReconciler) storedRightSizingEnabled(ctx context.Context, name string) (bool, error) {
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(mcov1beta2.GroupVersion.WithKind("MultiClusterObservability"))
+	if err := r.Client.Get(ctx, types.NamespacedName{Name: name}, u); err != nil {
+		return false, fmt.Errorf("failed to read the MCO CR %s: %w", name, err)
+	}
+	flags, _ := rsutility.RightSizingFlagsWithDefaults(u)
+	return flags.AnyEnabled(), nil
 }
 
 // refreshKeptMCOAAddOnDeploymentConfig re-applies the rendered ADC while MCOA is off, so the

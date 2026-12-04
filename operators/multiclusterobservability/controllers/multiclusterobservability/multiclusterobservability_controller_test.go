@@ -1952,6 +1952,8 @@ func TestMCOAWaitForManifestWorks(t *testing.T) {
 //     ADC is not re-created; a failed read is returned before the MCOA undeploy.
 //   - When capabilities were never configured, the ADC is undeployed with the
 //     rest of the MCOA resources (fresh-install cleanup unchanged).
+//   - With Capabilities.Platform set, the stored CR decides: RS flags omitted there count as
+//     their defaults (on), so MCOA stays. A failed read of it stops the pass.
 func TestMCOACleanupADCPreservation(t *testing.T) {
 	var (
 		name      = "monitoring"
@@ -2026,6 +2028,11 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 		expectRSValue string
 		// rsOn turns namespace right-sizing on, so MCOA stays.
 		rsOn bool
+		// storedRS sets RS flags in the stored CR that the cached CR reads as false; nil leaves one omitted.
+		// Each such case turns right-sizing on, so MCOA stays.
+		storedRS map[string]*bool
+		// failMCOGet makes the reconcile's read of the stored MCO CR fail.
+		failMCOGet bool
 	}{
 		{
 			name: "ADC preserved when right-sizing configured but all features disabled",
@@ -2102,6 +2109,38 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			capabilities:  rightSizingConfiguredAllOff(),
 			enableMetrics: true,
 			rsOn:          true,
+		},
+		{
+			name: "omitted right-sizing flags do not tear MCOA down",
+			// The cached CR reads them as false; the stored CR's defaults turn right-sizing on.
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			seedADC:       true,
+			seedRSValue:   "enabled",
+			storedRS:      map[string]*bool{"namespace": nil, "virtualization": nil, "workload": nil, "pod": nil},
+		},
+		{
+			name: "persisted defaults the cache does not have yet do not tear MCOA down",
+			// The order seen live: the analytics controller saved the defaults before this pass.
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			seedADC:       true,
+			seedRSValue:   "enabled",
+			storedRS: map[string]*bool{
+				"namespace": ptr.To(true), "virtualization": ptr.To(true), "workload": ptr.To(true), "pod": ptr.To(true),
+			},
+		},
+		{
+			name:          "an omitted virtualization flag alone keeps MCOA",
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			storedRS:      map[string]*bool{"virtualization": nil},
+		},
+		{
+			name:          "a failed read of the stored CR does not start the teardown",
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			failMCOGet:    true,
 		},
 	}
 
@@ -2202,6 +2241,34 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 					&mcov1beta2.MultiClusterObservability{},
 					&oav1beta1.ObservabilityAddon{},
 				).
+				WithInterceptorFuncs(interceptor.Funcs{
+					// The fake client drops explicit false flags (omitempty); the API server keeps them.
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						u, ok := obj.(*unstructured.Unstructured)
+						if !ok || u.GetKind() != "MultiClusterObservability" || tt.capabilities == nil {
+							return nil
+						}
+						if tt.failMCOGet {
+							return errors.NewServiceUnavailable("injected MCO read failure")
+						}
+						for _, kind := range []string{"namespace", "virtualization", "workload", "pod"} {
+							path := []string{"spec", "capabilities", "platform", "analytics", kind + "RightSizingRecommendation", "enabled"}
+							stored, set := tt.storedRS[kind]
+							if !set {
+								stored = ptr.To(false)
+							}
+							if _, found, _ := unstructured.NestedBool(u.Object, path...); !found && stored != nil {
+								if err := unstructured.SetNestedField(u.Object, *stored, path...); err != nil {
+									return err
+								}
+							}
+						}
+						return nil
+					},
+				}).
 				Build()
 			if tt.seedADC {
 				// Apply it through the deployer, with the field owner Reconcile uses, so
@@ -2252,10 +2319,28 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: name}}
 
 			result, err := r.Reconcile(t.Context(), req)
-			if tt.rsOn {
+			if tt.failMCOGet {
+				require.ErrorContains(t, err, "failed to read the MCO CR")
+				assert.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: config.MultiClusterObservabilityAddon}, &addonv1beta1.ClusterManagementAddOn{}),
+					"a failed read must not start the teardown")
+				return
+			}
+			if tt.rsOn || tt.storedRS != nil {
 				require.NoError(t, err)
+				assert.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: config.MultiClusterObservabilityAddon}, &addonv1beta1.ClusterManagementAddOn{}),
+					"the MCOA ClusterManagementAddOn must be kept while right-sizing is on")
 				assert.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: "rs-namespace-config", Namespace: namespace}, &corev1.ConfigMap{}),
 					"the right-sizing ConfigMap must be kept while right-sizing is on")
+				if tt.seedRSValue != "" {
+					// The cached all-off must not reach the kept ADC either.
+					kept := &unstructured.Unstructured{}
+					kept.SetGroupVersionKind(addonv1alpha1.SchemeGroupVersion.WithKind("AddOnDeploymentConfig"))
+					require.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: config.MultiClusterObservabilityAddon, Namespace: namespace}, kept))
+					vars, _, _ := unstructured.NestedSlice(kept.Object, "spec", "customizedVariables")
+					for _, key := range rsKeys {
+						assert.Contains(t, vars, map[string]any{"name": key, "value": tt.seedRSValue}, "ADC variable %s", key)
+					}
+				}
 				return
 			}
 
@@ -2263,10 +2348,10 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 				&addonv1beta1.ClusterManagementAddOn{})
 			assert.True(t, errors.IsNotFound(cmaErr), "the teardown must delete the MCOA ClusterManagementAddOn, got %v", cmaErr)
 
-			// The right-sizing ConfigMaps go only once the teardown is done.
+			// The right-sizing ConfigMaps go only once the teardown is done, and stay without a platform block.
 			rsCMErr := cl.Get(t.Context(), types.NamespacedName{Name: "rs-namespace-config", Namespace: namespace}, &corev1.ConfigMap{})
-			if tt.blockTeardown || tt.failADCGet {
-				assert.NoError(t, rsCMErr, "the right-sizing ConfigMap must stay until the teardown is done")
+			if tt.blockTeardown || tt.failADCGet || tt.capabilities == nil {
+				assert.NoError(t, rsCMErr, "the right-sizing ConfigMap must be kept")
 			} else {
 				assert.True(t, errors.IsNotFound(rsCMErr), "the right-sizing ConfigMap must be deleted, got %v", rsCMErr)
 			}

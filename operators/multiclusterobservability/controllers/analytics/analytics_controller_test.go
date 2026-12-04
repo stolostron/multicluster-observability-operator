@@ -904,6 +904,8 @@ func TestIndependentRightSizingDefaultsAndADC(t *testing.T) {
 					require.NoError(t, c.Get(t.Context(), types.NamespacedName{Name: mco.GetName()}, instance))
 					require.Equal(t, tt.wantWorkload, instance.Spec.Capabilities.Platform.Analytics.WorkloadRightSizingRecommendation.Enabled)
 					require.Equal(t, tt.wantPod, instance.Spec.Capabilities.Platform.Analytics.PodRightSizingRecommendation.Enabled)
+					require.True(t, instance.Spec.Capabilities.Platform.Analytics.VirtualizationRightSizingRecommendation.Enabled,
+						"an omitted virtualization flag is persisted on, whatever namespace is")
 				}
 				for _, delegated := range []bool{true, false} {
 					require.NoError(t, r.syncRightSizingStateToADC(t.Context(), instance, delegated, r.Log))
