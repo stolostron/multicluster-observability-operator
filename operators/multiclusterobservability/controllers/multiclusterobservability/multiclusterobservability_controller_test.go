@@ -28,6 +28,7 @@ import (
 	mcoshared "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/shared"
 	oav1beta1 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta1"
 	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
+	rsutility "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/analytics/rightsizing/rs-utility"
 	mcostatusctrl "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/status"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/config"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/rendering"
@@ -65,6 +66,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -855,6 +857,7 @@ func TestImageReplaceForMCO(t *testing.T) {
 	require.NoError(t, routev1.Install(s))
 	require.NoError(t, oauthv1.AddToScheme(s))
 	require.NoError(t, clusterv1.Install(s))
+	require.NoError(t, clusterv1beta1.Install(s))
 	require.NoError(t, policyv1.AddToScheme(s))
 	require.NoError(t, addonv1beta1.Install(s))
 	require.NoError(t, workv1.Install(s))
@@ -1942,17 +1945,40 @@ func TestMCOAWaitForManifestWorks(t *testing.T) {
 // block (entered when !MCOAEnabled && !RightSizingEnabled) and verifies the fate
 // of the AddOnDeploymentConfig:
 //   - When right-sizing has been configured (Capabilities.Platform != nil) but all
-//     features are disabled, the ADC must SURVIVE cleanup so the analytics
+//     features are disabled, the ADC must SURVIVE cleanup so this
 //     controller can sync its RS variables to "disabled" (e2e rightsizing/g2
 //     "Should set both ADC RS variables to 'disabled'").
+//   - The kept ADC is re-applied from the CR on every pass, even mid-teardown. A missing
+//     ADC is not re-created; a failed read is returned before the MCOA undeploy.
 //   - When capabilities were never configured, the ADC is undeployed with the
 //     rest of the MCOA resources (fresh-install cleanup unchanged).
+//   - With Capabilities.Platform set, the stored CR decides: RS flags omitted there count as
+//     their defaults (on), so MCOA stays. A failed read of it stops the pass.
 func TestMCOACleanupADCPreservation(t *testing.T) {
 	var (
 		name      = "monitoring"
 		namespace = config.GetDefaultNamespace()
 		mcoUID    = types.UID("mco-uid-adc-cleanup-test")
+		rsKeys    = []string{
+			util.ADCKeyPlatformNamespaceRightSizing,
+			util.ADCKeyPlatformVirtualizationRightSizing,
+			util.ADCKeyPlatformWorkloadRightSizing,
+			util.ADCKeyPlatformPodRightSizing,
+		}
 	)
+
+	// Platform != nil => RightSizingConfigured == true; every feature false
+	// => MCOAEnabled == false && RightSizingEnabled == false => cleanup runs.
+	rightSizingConfiguredAllOff := func() *mcov1beta2.CapabilitiesSpec {
+		return &mcov1beta2.CapabilitiesSpec{
+			Platform: &mcov1beta2.PlatformCapabilitiesSpec{
+				Analytics: mcov1beta2.PlatformAnalyticsSpec{
+					WorkloadRightSizingRecommendation: mcov1beta2.PlatformRightSizingRecommendationSpec{Enabled: false},
+					PodRightSizingRecommendation:      mcov1beta2.PlatformRightSizingRecommendationSpec{Enabled: false},
+				},
+			},
+		}
+	}
 
 	newMCO := func(caps *mcov1beta2.CapabilitiesSpec, enableMetrics bool) *mcov1beta2.MultiClusterObservability {
 		return &mcov1beta2.MultiClusterObservability{
@@ -1989,30 +2015,132 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 		name          string
 		capabilities  *mcov1beta2.CapabilitiesSpec
 		enableMetrics bool
-		expectADC     bool
+		// seedADC seeds the ADC before the reconcile.
+		seedADC bool
+		// seedRSValue, when set, seeds the ADC with every RS variable at this value.
+		seedRSValue string
+		// blockTeardown keeps an MCOA ManagedClusterAddOn, so the teardown wait requeues.
+		blockTeardown bool
+		// failADCGet makes the reconcile's read of the ADC fail.
+		failADCGet bool
+		expectADC  bool
+		// expectRSValue is the value of every RS variable in the kept ADC.
+		expectRSValue string
+		// rsOn turns namespace right-sizing on, so MCOA stays.
+		rsOn bool
+		// storedRS sets RS flags in the stored CR that the cached CR reads as false; nil leaves one omitted.
+		// Each such case turns right-sizing on, so MCOA stays.
+		storedRS map[string]*bool
+		// failMCOGet makes the reconcile's read of the stored MCO CR fail.
+		failMCOGet bool
 	}{
 		{
 			name: "ADC preserved when right-sizing configured but all features disabled",
-			// Platform != nil => RightSizingConfigured == true; every feature false
-			// => MCOAEnabled == false && RightSizingEnabled == false => cleanup runs.
-			// ADC is preserved so the analytics controller can still sync disabled state.
-			capabilities: &mcov1beta2.CapabilitiesSpec{
-				Platform: &mcov1beta2.PlatformCapabilitiesSpec{
-					Analytics: mcov1beta2.PlatformAnalyticsSpec{
-						WorkloadRightSizingRecommendation: mcov1beta2.PlatformRightSizingRecommendationSpec{Enabled: false},
-						PodRightSizingRecommendation:      mcov1beta2.PlatformRightSizingRecommendationSpec{Enabled: false},
-					},
-				},
-			},
+			// The delete loop keeps the ADC. It is seeded with the values the refresh
+			// writes, so this case does not depend on the refresh.
+			capabilities:  rightSizingConfiguredAllOff(),
 			enableMetrics: true,
+			seedADC:       true,
+			seedRSValue:   "disabled",
 			expectADC:     true,
+			expectRSValue: "disabled",
 		},
 		{
 			name: "ADC undeployed on legacy upgrade with no capabilities",
 			// enableMetrics true (legacy) + capabilities nil → MCOAEnabled == false.
 			capabilities:  nil,
 			enableMetrics: true,
+			seedADC:       true,
 			expectADC:     false,
+		},
+		{
+			name: "stale RS variables in the kept ADC are reset to disabled",
+			// A pass that read the CR before right-sizing went off left "enabled".
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			seedADC:       true,
+			seedRSValue:   "enabled",
+			expectADC:     true,
+			expectRSValue: "disabled",
+		},
+		{
+			name: "kept ADC is refreshed while the teardown is still running",
+			// The teardown can take minutes; the ADC must not say "enabled" meanwhile.
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			seedADC:       true,
+			seedRSValue:   "enabled",
+			blockTeardown: true,
+			expectADC:     true,
+			expectRSValue: "disabled",
+		},
+		{
+			name: "missing ADC is not re-created while MCOA is off",
+			// Like the analytics controller, the refresh only updates an existing ADC.
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			seedADC:       false,
+			expectADC:     false,
+		},
+		{
+			name: "never-configured ADC is left alone while the teardown is still running",
+			// Without capabilities the refresh does not run; the ADC goes with the
+			// other MCOA resources once the teardown is done.
+			capabilities:  nil,
+			enableMetrics: true,
+			seedADC:       true,
+			seedRSValue:   "enabled",
+			blockTeardown: true,
+			expectADC:     true,
+			expectRSValue: "enabled",
+		},
+		{
+			name: "teardown starts even when the ADC read fails",
+			// The reconcile returns the error, so the refresh is retried.
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			seedADC:       true,
+			seedRSValue:   "enabled",
+			failADCGet:    true,
+		},
+		{
+			name: "right-sizing ConfigMaps are kept while right-sizing is on",
+			// MCOA stays, and it deletes the ConfigMaps of the kinds that are off.
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			rsOn:          true,
+		},
+		{
+			name: "omitted right-sizing flags do not tear MCOA down",
+			// The cached CR reads them as false; the stored CR's defaults turn right-sizing on.
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			seedADC:       true,
+			seedRSValue:   "enabled",
+			storedRS:      map[string]*bool{"namespace": nil, "virtualization": nil, "workload": nil, "pod": nil},
+		},
+		{
+			name: "persisted defaults the cache does not have yet do not tear MCOA down",
+			// The order seen live: the analytics controller saved the defaults before this pass.
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			seedADC:       true,
+			seedRSValue:   "enabled",
+			storedRS: map[string]*bool{
+				"namespace": ptr.To(true), "virtualization": ptr.To(true), "workload": ptr.To(true), "pod": ptr.To(true),
+			},
+		},
+		{
+			name:          "an omitted virtualization flag alone keeps MCOA",
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			storedRS:      map[string]*bool{"virtualization": nil},
+		},
+		{
+			name:          "a failed read of the stored CR does not start the teardown",
+			capabilities:  rightSizingConfiguredAllOff(),
+			enableMetrics: true,
+			failMCOGet:    true,
 		},
 	}
 
@@ -2022,6 +2150,9 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			tlstesting.NewFakeTLSClientBuilder().Build(t)
 
 			mco := newMCO(tt.capabilities, tt.enableMetrics)
+			if tt.rsOn {
+				mco.Spec.Capabilities.Platform.Analytics.NamespaceRightSizingRecommendation.Enabled = true
+			}
 
 			// Seed the ADC exactly as the operator deploys it: rendered from
 			// manifests/base/multicluster-observability-addon (v1alpha1 GVK) and
@@ -2033,6 +2164,14 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			adc.SetNamespace(namespace)
 			controllerRef := metav1.NewControllerRef(mco, mcov1beta2.GroupVersion.WithKind("MultiClusterObservability"))
 			adc.SetOwnerReferences([]metav1.OwnerReference{*controllerRef})
+			if tt.seedRSValue != "" {
+				vars := make([]any, 0, 1+len(rsKeys))
+				vars = append(vars, map[string]any{"name": util.ADCKeyRightSizingDelegated, "value": "true"})
+				for _, key := range rsKeys {
+					vars = append(vars, map[string]any{"name": key, "value": tt.seedRSValue})
+				}
+				require.NoError(t, unstructured.SetNestedSlice(adc.Object, vars, "spec", "customizedVariables"))
+			}
 
 			s := runtime.NewScheme()
 			require.NoError(t, scheme.AddToScheme(s))
@@ -2052,7 +2191,7 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			require.NoError(t, storev1.AddToScheme(s))
 
 			objs := []runtime.Object{
-				mco, adc,
+				mco,
 				createObservatoriumAPIService(name, namespace),
 				newTestCert(config.ServerCACerts, namespace),
 				newTestCert(config.ClientCACerts, namespace),
@@ -2061,6 +2200,10 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 				newTestCert(config.ProxyRouteBYOCAName, namespace),
 				newTestCert(config.ProxyRouteBYOCERTName, namespace),
 				newClusterManagementAddon(),
+				// The MCOA ClusterManagementAddOn: the teardown deletes it first.
+				&addonv1beta1.ClusterManagementAddOn{
+					ObjectMeta: metav1.ObjectMeta{Name: config.MultiClusterObservabilityAddon},
+				},
 				&corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "extension-apiserver-authentication",
@@ -2069,6 +2212,25 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 					Data: map[string]string{"client-ca-file": "test"},
 				},
 				newStorageClass("gp2", true),
+				// MCOA's right-sizing ConfigMap, and a ConfigMap without the right-sizing label.
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "rs-namespace-config",
+						Namespace: namespace,
+						Labels:    map[string]string{rsutility.RSManagedByLabel: rsutility.RSManagedByValue},
+					},
+				},
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: "unrelated-config", Namespace: namespace},
+				},
+			}
+			if tt.blockTeardown {
+				objs = append(objs, &addonv1beta1.ManagedClusterAddOn{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      config.MultiClusterObservabilityAddon,
+						Namespace: "cluster1",
+					},
+				})
 			}
 
 			cl := fake.NewClientBuilder().
@@ -2079,7 +2241,40 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 					&mcov1beta2.MultiClusterObservability{},
 					&oav1beta1.ObservabilityAddon{},
 				).
+				WithInterceptorFuncs(interceptor.Funcs{
+					// The fake client drops explicit false flags (omitempty); the API server keeps them.
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						u, ok := obj.(*unstructured.Unstructured)
+						if !ok || u.GetKind() != "MultiClusterObservability" || tt.capabilities == nil {
+							return nil
+						}
+						if tt.failMCOGet {
+							return errors.NewServiceUnavailable("injected MCO read failure")
+						}
+						for _, kind := range []string{"namespace", "virtualization", "workload", "pod"} {
+							path := []string{"spec", "capabilities", "platform", "analytics", kind + "RightSizingRecommendation", "enabled"}
+							stored, set := tt.storedRS[kind]
+							if !set {
+								stored = ptr.To(false)
+							}
+							if _, found, _ := unstructured.NestedBool(u.Object, path...); !found && stored != nil {
+								if err := unstructured.SetNestedField(u.Object, *stored, path...); err != nil {
+									return err
+								}
+							}
+						}
+						return nil
+					},
+				}).
 				Build()
+			if tt.seedADC {
+				// Apply it through the deployer, with the field owner Reconcile uses, so
+				// that the apply owns the RS variables and the owner reference.
+				require.NoError(t, deploying.NewDeployer(cl, name).Deploy(t.Context(), adc))
+			}
 
 			imageClient := &fakeimagev1client.FakeImageV1{Fake: &(fakeimageclient.NewSimpleClientset().Fake)}
 			_, err := imageClient.ImageStreams(config.OauthProxyImageStreamNamespace).Create(t.Context(),
@@ -2102,8 +2297,20 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 				}, metav1.CreateOptions{})
 			require.NoError(t, err)
 
+			var reconcileClient client.Client = cl
+			if tt.failADCGet {
+				// Fail the refresh's unstructured read of the ADC.
+				reconcileClient = interceptor.NewClient(cl, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if u, ok := obj.(*unstructured.Unstructured); ok && u.GetKind() == "AddOnDeploymentConfig" {
+							return errors.NewServiceUnavailable("injected ADC read failure")
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+			}
 			r := &MultiClusterObservabilityReconciler{
-				Client:      cl,
+				Client:      reconcileClient,
 				Scheme:      s,
 				CRDMap:      map[string]bool{config.IngressControllerCRD: true},
 				ImageClient: imageClient,
@@ -2111,8 +2318,58 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			config.SetMonitoringCRName(name)
 			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: name}}
 
-			_, err = r.Reconcile(t.Context(), req)
+			result, err := r.Reconcile(t.Context(), req)
+			if tt.failMCOGet {
+				require.ErrorContains(t, err, "failed to read the MCO CR")
+				assert.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: config.MultiClusterObservabilityAddon}, &addonv1beta1.ClusterManagementAddOn{}),
+					"a failed read must not start the teardown")
+				return
+			}
+			if tt.rsOn || tt.storedRS != nil {
+				require.NoError(t, err)
+				assert.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: config.MultiClusterObservabilityAddon}, &addonv1beta1.ClusterManagementAddOn{}),
+					"the MCOA ClusterManagementAddOn must be kept while right-sizing is on")
+				assert.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: "rs-namespace-config", Namespace: namespace}, &corev1.ConfigMap{}),
+					"the right-sizing ConfigMap must be kept while right-sizing is on")
+				if tt.seedRSValue != "" {
+					// The cached all-off must not reach the kept ADC either.
+					kept := &unstructured.Unstructured{}
+					kept.SetGroupVersionKind(addonv1alpha1.SchemeGroupVersion.WithKind("AddOnDeploymentConfig"))
+					require.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: config.MultiClusterObservabilityAddon, Namespace: namespace}, kept))
+					vars, _, _ := unstructured.NestedSlice(kept.Object, "spec", "customizedVariables")
+					for _, key := range rsKeys {
+						assert.Contains(t, vars, map[string]any{"name": key, "value": tt.seedRSValue}, "ADC variable %s", key)
+					}
+				}
+				return
+			}
+
+			cmaErr := cl.Get(t.Context(), types.NamespacedName{Name: config.MultiClusterObservabilityAddon},
+				&addonv1beta1.ClusterManagementAddOn{})
+			assert.True(t, errors.IsNotFound(cmaErr), "the teardown must delete the MCOA ClusterManagementAddOn, got %v", cmaErr)
+
+			// The right-sizing ConfigMaps go only once the teardown is done, and stay without a platform block.
+			rsCMErr := cl.Get(t.Context(), types.NamespacedName{Name: "rs-namespace-config", Namespace: namespace}, &corev1.ConfigMap{})
+			if tt.blockTeardown || tt.failADCGet || tt.capabilities == nil {
+				assert.NoError(t, rsCMErr, "the right-sizing ConfigMap must be kept")
+			} else {
+				assert.True(t, errors.IsNotFound(rsCMErr), "the right-sizing ConfigMap must be deleted, got %v", rsCMErr)
+			}
+			assert.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: "unrelated-config", Namespace: namespace}, &corev1.ConfigMap{}),
+				"a ConfigMap without the right-sizing label must be kept")
+
+			if tt.failADCGet {
+				require.Error(t, err)
+				assert.True(t, errors.IsServiceUnavailable(err), "Reconcile must return the ADC read error, got %v", err)
+				return
+			}
 			require.NoError(t, err)
+			if tt.blockTeardown {
+				assert.Equal(t, mcoaCleanupRequeueInterval, result.RequeueAfter,
+					"the teardown wait must requeue while an MCOA ManagedClusterAddOn remains")
+			} else {
+				assert.Zero(t, result.RequeueAfter, "the reconcile must get past the teardown wait")
+			}
 
 			got := &unstructured.Unstructured{}
 			got.SetAPIVersion(addonv1alpha1.SchemeGroupVersion.String())
@@ -2121,13 +2378,32 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 				Name:      config.MultiClusterObservabilityAddon,
 				Namespace: namespace,
 			}, got)
-			if tt.expectADC {
-				require.NoError(t, err,
-					"AddOnDeploymentConfig must survive MCOA cleanup when right-sizing is configured but disabled")
-			} else {
-				assert.True(t, errors.IsNotFound(err),
-					"AddOnDeploymentConfig should be undeployed when capabilities were never configured")
+			if !tt.expectADC {
+				assert.True(t, errors.IsNotFound(err), "AddOnDeploymentConfig must not exist after the reconcile")
+				return
 			}
+			require.NoError(t, err, "AddOnDeploymentConfig must still exist after the reconcile")
+
+			vars, found, err := unstructured.NestedSlice(got.Object, "spec", "customizedVariables")
+			require.NoError(t, err)
+			require.True(t, found, "the kept ADC must carry the right-sizing variables")
+			values := make(map[string]string, len(vars))
+			for _, v := range vars {
+				variable, ok := v.(map[string]any)
+				require.True(t, ok)
+				varName, _ := variable["name"].(string)
+				varValue, _ := variable["value"].(string)
+				values[varName] = varValue
+			}
+			for _, key := range rsKeys {
+				assert.Equal(t, tt.expectRSValue, values[key], "ADC variable %s", key)
+			}
+			assert.Equal(t, "true", values[util.ADCKeyRightSizingDelegated])
+
+			owners := got.GetOwnerReferences()
+			require.Len(t, owners, 1, "the kept ADC must stay owned by the MCO CR")
+			assert.Equal(t, mcoUID, owners[0].UID)
+			assert.True(t, ptr.Deref(owners[0].Controller, false))
 		})
 	}
 }
