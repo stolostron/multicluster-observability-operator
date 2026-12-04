@@ -351,7 +351,7 @@ func (r *MultiClusterObservabilityReconciler) Reconcile(ctx context.Context, req
 		}
 	}
 
-	if !rendering.MCOAEnabled(instance) && !rendering.RightSizingEnabled(instance) {
+	if !rendering.MCOARequired(instance) {
 		// Explicitly delete the CMA so the addon framework cleans up ManagedClusterAddons
 		// and ManifestWorks on spokes. MCOAResources() skips CMA when DisableCMAORender
 		// is set (to preserve user annotations during normal operation), but during cleanup

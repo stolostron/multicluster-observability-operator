@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	routev1 "github.com/openshift/api/route/v1"
+	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	mcoshared "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/shared"
 	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
 	mcoconfig "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/config"
@@ -582,6 +583,74 @@ func TestMCOAEnabled(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := MCOAEnabled(tt.cr)
 			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+func TestMCOARequired(t *testing.T) {
+	// legacyCR returns a CR with enableMetrics true, so platform metrics stay off, and with the capabilities set.
+	legacyCR := func(set func(*mcov1beta2.CapabilitiesSpec)) *mcov1beta2.MultiClusterObservability {
+		caps := &mcov1beta2.CapabilitiesSpec{
+			Platform:      &mcov1beta2.PlatformCapabilitiesSpec{},
+			UserWorkloads: &mcov1beta2.UserWorkloadCapabilitiesSpec{},
+		}
+		set(caps)
+		return &mcov1beta2.MultiClusterObservability{Spec: mcov1beta2.MultiClusterObservabilitySpec{
+			ObservabilityAddonSpec: &mcoshared.ObservabilityAddonSpec{EnableMetrics: true},
+			Capabilities:           caps,
+		}}
+	}
+	tests := []struct {
+		name string
+		cr   *mcov1beta2.MultiClusterObservability
+		want bool
+	}{
+		{
+			name: "legacy CR without capabilities",
+			cr: &mcov1beta2.MultiClusterObservability{Spec: mcov1beta2.MultiClusterObservabilitySpec{
+				ObservabilityAddonSpec: &mcoshared.ObservabilityAddonSpec{EnableMetrics: true},
+			}},
+			want: false,
+		},
+		{name: "every capability off", cr: legacyCR(func(*mcov1beta2.CapabilitiesSpec) {}), want: false},
+		{name: "new install: platform metrics on by default", cr: &mcov1beta2.MultiClusterObservability{}, want: true},
+		{name: "namespace right-sizing only", cr: legacyCR(func(c *mcov1beta2.CapabilitiesSpec) {
+			c.Platform.Analytics.NamespaceRightSizingRecommendation.Enabled = true
+		}), want: true},
+		{name: "virtualization right-sizing only", cr: legacyCR(func(c *mcov1beta2.CapabilitiesSpec) {
+			c.Platform.Analytics.VirtualizationRightSizingRecommendation.Enabled = true
+		}), want: true},
+		{name: "workload right-sizing only", cr: legacyCR(func(c *mcov1beta2.CapabilitiesSpec) {
+			c.Platform.Analytics.WorkloadRightSizingRecommendation.Enabled = true
+		}), want: true},
+		{name: "pod right-sizing only", cr: legacyCR(func(c *mcov1beta2.CapabilitiesSpec) {
+			c.Platform.Analytics.PodRightSizingRecommendation.Enabled = true
+		}), want: true},
+		{name: "incident detection only", cr: legacyCR(func(c *mcov1beta2.CapabilitiesSpec) {
+			c.Platform.Analytics.IncidentDetection.Enabled = true
+		}), want: true},
+		{name: "user workload metrics only", cr: legacyCR(func(c *mcov1beta2.CapabilitiesSpec) {
+			c.UserWorkloads.Metrics.Default.Enabled = true
+		}), want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, MCOARequired(tt.cr))
+
+			// The Telemetry rule reads the MCOA gauges exactly when MCOA is deployed, and the constant otherwise.
+			obj, err := (&MCORenderer{cr: tt.cr}).renderRightSizingTelemetryRule()
+			require.NoError(t, err)
+			rule := &monitoringv1.PrometheusRule{}
+			require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, rule))
+			require.Len(t, rule.Spec.Groups, 1)
+			require.Len(t, rule.Spec.Groups[0].Rules, 2)
+			wantEnabled, wantClusters := RightSizingZeroTelemetryExpr, RightSizingZeroTelemetryExpr
+			if tt.want {
+				wantEnabled, wantClusters = RightSizingEnabledTelemetryExpr, RightSizingClustersTelemetryExpr
+			}
+			assert.Equal(t, wantEnabled, rule.Spec.Groups[0].Rules[0].Expr.String())
+			assert.Equal(t, wantClusters, rule.Spec.Groups[0].Rules[1].Expr.String())
 		})
 	}
 }

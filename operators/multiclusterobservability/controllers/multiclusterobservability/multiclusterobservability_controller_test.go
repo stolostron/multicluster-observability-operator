@@ -52,6 +52,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
 	_ "k8s.io/client-go/plugin/pkg/client/auth/gcp"
 	"k8s.io/client-go/util/workqueue"
@@ -1952,6 +1953,8 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 		name      = "monitoring"
 		namespace = config.GetDefaultNamespace()
 		mcoUID    = types.UID("mco-uid-adc-cleanup-test")
+		// mcoaManager is the MCOA manager Deployment that MCO deploys while MCOA is required.
+		mcoaManager = "multicluster-observability-addon-manager"
 	)
 
 	newMCO := func(caps *mcov1beta2.CapabilitiesSpec, enableMetrics bool) *mcov1beta2.MultiClusterObservability {
@@ -1985,11 +1988,38 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 		}
 	}
 
+	// newTelemetryRule returns the right-sizing Telemetry rule as an earlier reconcile left it: controlled by the
+	// MCO CR, with these exprs (flag, then count).
+	newTelemetryRule := func(owner *metav1.OwnerReference, exprs []string) *monitoringv1.PrometheusRule {
+		return &monitoringv1.PrometheusRule{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            rendering.RightSizingTelemetryRuleName,
+				Namespace:       namespace,
+				OwnerReferences: []metav1.OwnerReference{*owner},
+			},
+			Spec: monitoringv1.PrometheusRuleSpec{Groups: []monitoringv1.RuleGroup{{
+				Name: "telemetry.rules",
+				Rules: []monitoringv1.Rule{
+					{Record: "kind:acm_rightsizing_recommendation_enabled:max", Expr: intstr.FromString(exprs[0])},
+					{Record: "kind:acm_rightsizing_recommendation_managed_clusters:max", Expr: intstr.FromString(exprs[1])},
+				},
+			}}},
+		}
+	}
+	gaugeExprs := []string{rendering.RightSizingEnabledTelemetryExpr, rendering.RightSizingClustersTelemetryExpr}
+	constExprs := []string{rendering.RightSizingZeroTelemetryExpr, rendering.RightSizingZeroTelemetryExpr}
+
 	tests := []struct {
 		name          string
 		capabilities  *mcov1beta2.CapabilitiesSpec
 		enableMetrics bool
 		expectADC     bool
+		// expectMCOA: the MCOA manager Deployment exists after the reconcile, so MCOA was not torn down.
+		expectMCOA bool
+		// seedRuleExprs, when set, seeds the right-sizing Telemetry rule with these exprs, so the reconcile has to
+		// update the rule instead of creating it.
+		seedRuleExprs []string
+		wantRuleExprs []string
 	}{
 		{
 			name: "ADC preserved when right-sizing configured but all features disabled",
@@ -2006,6 +2036,7 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			},
 			enableMetrics: true,
 			expectADC:     true,
+			wantRuleExprs: constExprs,
 		},
 		{
 			name: "ADC undeployed on legacy upgrade with no capabilities",
@@ -2013,6 +2044,56 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			capabilities:  nil,
 			enableMetrics: true,
 			expectADC:     false,
+			wantRuleExprs: constExprs,
+		},
+		{
+			name: "telemetry rule kept and set to the constant when MCOA is torn down",
+			// As in the first case, MCOA is torn down. The rule still holds the gauge exprs from when MCOA was deployed.
+			capabilities: &mcov1beta2.CapabilitiesSpec{
+				Platform: &mcov1beta2.PlatformCapabilitiesSpec{
+					Analytics: mcov1beta2.PlatformAnalyticsSpec{
+						WorkloadRightSizingRecommendation: mcov1beta2.PlatformRightSizingRecommendationSpec{Enabled: false},
+						PodRightSizingRecommendation:      mcov1beta2.PlatformRightSizingRecommendationSpec{Enabled: false},
+					},
+				},
+			},
+			enableMetrics: true,
+			expectADC:     true,
+			seedRuleExprs: gaugeExprs,
+			wantRuleExprs: constExprs,
+		},
+		{
+			name: "telemetry rule set back to the gauges when a right-sizing kind is turned on",
+			// One kind on, so MCOA is deployed. The rule still holds the constant from the teardown.
+			capabilities: &mcov1beta2.CapabilitiesSpec{
+				Platform: &mcov1beta2.PlatformCapabilitiesSpec{
+					Analytics: mcov1beta2.PlatformAnalyticsSpec{
+						WorkloadRightSizingRecommendation: mcov1beta2.PlatformRightSizingRecommendationSpec{Enabled: true},
+					},
+				},
+			},
+			enableMetrics: true,
+			expectADC:     true,
+			expectMCOA:    true,
+			seedRuleExprs: constExprs,
+			wantRuleExprs: gaugeExprs,
+		},
+		{
+			name: "MCOA kept and the telemetry rule reads the gauges while only incident detection is on",
+			// Every right-sizing kind off, but another MCOA capability on: MCOARequired holds, so the controller must not
+			// tear MCOA down, and the rule reads the MCOA gauges (all kinds report 0).
+			capabilities: &mcov1beta2.CapabilitiesSpec{
+				Platform: &mcov1beta2.PlatformCapabilitiesSpec{
+					Analytics: mcov1beta2.PlatformAnalyticsSpec{
+						IncidentDetection: mcov1beta2.PlatformIncidentDetectionSpec{Enabled: true},
+					},
+				},
+			},
+			enableMetrics: true,
+			expectADC:     true,
+			expectMCOA:    true,
+			seedRuleExprs: constExprs,
+			wantRuleExprs: gaugeExprs,
 		},
 	}
 
@@ -2050,6 +2131,7 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 			require.NoError(t, migrationv1alpha1.SchemeBuilder.AddToScheme(s))
 			require.NoError(t, operatorv1.AddToScheme(s))
 			require.NoError(t, storev1.AddToScheme(s))
+			require.NoError(t, monitoringv1.AddToScheme(s))
 
 			objs := []runtime.Object{
 				mco, adc,
@@ -2069,6 +2151,16 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 					Data: map[string]string{"client-ca-file": "test"},
 				},
 				newStorageClass("gp2", true),
+				// The MCOA manager Deployment as an earlier reconcile left it while MCOA was deployed, so a teardown
+				// has something to remove.
+				&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+					Name:            mcoaManager,
+					Namespace:       namespace,
+					OwnerReferences: []metav1.OwnerReference{*controllerRef},
+				}},
+			}
+			if tt.seedRuleExprs != nil {
+				objs = append(objs, newTelemetryRule(controllerRef, tt.seedRuleExprs))
 			}
 
 			cl := fake.NewClientBuilder().
@@ -2128,6 +2220,27 @@ func TestMCOACleanupADCPreservation(t *testing.T) {
 				assert.True(t, errors.IsNotFound(err),
 					"AddOnDeploymentConfig should be undeployed when capabilities were never configured")
 			}
+
+			err = cl.Get(t.Context(), types.NamespacedName{Name: mcoaManager, Namespace: namespace}, &appsv1.Deployment{})
+			if tt.expectMCOA {
+				require.NoError(t, err, "the MCOA manager Deployment must stay while MCOARequired holds")
+			} else {
+				assert.True(t, errors.IsNotFound(err), "the MCOA teardown must remove the MCOA manager Deployment")
+			}
+
+			// The rule outlives the MCOA teardown, keeps its controller reference, and its exprs follow the MCOA gate.
+			rule := &monitoringv1.PrometheusRule{}
+			require.NoError(t, cl.Get(t.Context(), types.NamespacedName{
+				Name:      rendering.RightSizingTelemetryRuleName,
+				Namespace: namespace,
+			}, rule), "the right-sizing Telemetry rule must exist after the reconcile")
+			owner := metav1.GetControllerOf(rule)
+			require.NotNil(t, owner, "the right-sizing Telemetry rule must be controlled by the MCO CR")
+			assert.Equal(t, mcoUID, owner.UID)
+			require.Len(t, rule.Spec.Groups, 1)
+			require.Len(t, rule.Spec.Groups[0].Rules, 2)
+			assert.Equal(t, tt.wantRuleExprs[0], rule.Spec.Groups[0].Rules[0].Expr.String())
+			assert.Equal(t, tt.wantRuleExprs[1], rule.Spec.Groups[0].Rules[1].Expr.String())
 		})
 	}
 }

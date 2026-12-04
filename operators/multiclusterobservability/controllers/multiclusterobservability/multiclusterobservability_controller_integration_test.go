@@ -26,6 +26,7 @@ import (
 	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/multiclusterobservability"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/config"
+	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/rendering"
 	tlsutil "github.com/stolostron/multicluster-observability-operator/operators/pkg/util"
 	observatoriumAPIs "github.com/stolostron/observatorium-operator/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
@@ -126,6 +127,29 @@ func TestIntegrationMCO_HubRules(t *testing.T) {
 		containsRules := slices.ContainsFunc(hubRules.Spec.Groups, func(e promv1.RuleGroup) bool { return e.Name == "acm-thanos-compact" }) // ensures content is set
 		if !containsRules {
 			return false, fmt.Errorf("PrometheusRule object doesn't contain expected rules: %v", hubRules.Spec.Groups)
+		}
+
+		return true, nil
+	})
+	assert.NoError(t, err)
+
+	// Ensure that the right-sizing Telemetry rule is set. MCOA is off for this CR, so both records use the constant.
+	err = wait.PollUntilContextTimeout(ctx, time.Second, 15*time.Second, false, func(ctx context.Context) (done bool, err error) {
+		telemetryRule := &promv1.PrometheusRule{}
+		err = k8sHubClient.Get(ctx, types.NamespacedName{Name: rendering.RightSizingTelemetryRuleName, Namespace: hubNamespace}, telemetryRule)
+		if err != nil {
+			if errors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if len(telemetryRule.Spec.Groups) != 1 || len(telemetryRule.Spec.Groups[0].Rules) != 2 {
+			return false, fmt.Errorf("PrometheusRule %s doesn't contain the expected rules: %v", rendering.RightSizingTelemetryRuleName, telemetryRule.Spec.Groups)
+		}
+		for _, rule := range telemetryRule.Spec.Groups[0].Rules {
+			if rule.Expr.String() != rendering.RightSizingZeroTelemetryExpr {
+				return false, fmt.Errorf("record %s has expr %q, want the constant", rule.Record, rule.Expr.String())
+			}
 		}
 
 		return true, nil
