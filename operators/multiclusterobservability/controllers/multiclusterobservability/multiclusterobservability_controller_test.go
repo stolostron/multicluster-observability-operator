@@ -1945,16 +1945,11 @@ func TestMCOAWaitForManifestWorks(t *testing.T) {
 // block (entered when !MCOAEnabled && !RightSizingEnabled) and verifies the fate
 // of the AddOnDeploymentConfig:
 //   - When right-sizing has been configured (Capabilities.Platform != nil) but all
-//     features are disabled, the ADC must SURVIVE cleanup so the analytics
+//     features are disabled, the ADC must SURVIVE cleanup so this
 //     controller can sync its RS variables to "disabled" (e2e rightsizing/g2
 //     "Should set both ADC RS variables to 'disabled'").
-//   - The kept ADC is re-applied from the CR on every pass, also while the
-//     teardown is still running, so RS variables that an earlier reconcile left
-//     at "enabled" end up "disabled", and the ADC keeps its controller
-//     reference. A missing ADC is not re-created and a never-configured ADC is
-//     left alone. A failed ADC read still lets the teardown start (the MCOA
-//     ClusterManagementAddOn is deleted); Reconcile then returns the error
-//     before the MCOA undeploy, as a failed deploy does, so it is retried.
+//   - The kept ADC is re-applied from the CR on every pass, even mid-teardown. A missing
+//     ADC is not re-created; a failed read is returned before the MCOA undeploy.
 //   - When capabilities were never configured, the ADC is undeployed with the
 //     rest of the MCOA resources (fresh-install cleanup unchanged).
 func TestMCOACleanupADCPreservation(t *testing.T) {

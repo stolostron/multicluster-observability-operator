@@ -1304,11 +1304,8 @@ func syncMCOACMAGrafanaLink(
 	return nil
 }
 
-// refreshKeptMCOAAddOnDeploymentConfig re-applies the rendered AddOnDeploymentConfig while
-// MCOA is off, so that the right-sizing variables of the kept ADC follow the CR. The apply
-// also drops the variables that this field manager applied before and the render no longer
-// has, such as those of MCOA features that were on. It skips an ADC that is missing when it
-// reads it, like the analytics controller.
+// refreshKeptMCOAAddOnDeploymentConfig re-applies the rendered ADC while MCOA is off, so the
+// right-sizing variables of the kept ADC follow the CR. A missing ADC is skipped.
 func (r *MultiClusterObservabilityReconciler) refreshKeptMCOAAddOnDeploymentConfig(
 	ctx context.Context,
 	instance *mcov1beta2.MultiClusterObservability,
@@ -1327,9 +1324,8 @@ func (r *MultiClusterObservabilityReconciler) refreshKeptMCOAAddOnDeploymentConf
 		if err != nil {
 			return fmt.Errorf("failed to get %s %s/%s: %w", res.GetKind(), res.GetNamespace(), res.GetName(), err)
 		}
-		// The apply must carry the controller reference: without it, server-side apply
-		// would drop the one this field manager set, and the ADC would no longer be GC'd
-		// with the MCO CR.
+		// Keep the controller reference, or the apply drops it and the ADC is no longer
+		// garbage-collected with the MCO CR.
 		if err := controllerutil.SetControllerReference(instance, res, r.Scheme); err != nil {
 			return fmt.Errorf("failed to set the controller reference on %s %s/%s: %w", res.GetKind(), res.GetNamespace(), res.GetName(), err)
 		}

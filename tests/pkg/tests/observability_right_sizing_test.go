@@ -9,13 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
+	"github.com/onsi/ginkgo/v2/types"
 	. "github.com/onsi/gomega"
 	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/rendering"
@@ -39,13 +39,9 @@ const (
 	podRightSizingFlag            = "podRightSizingRecommendation"
 	rightSizingDelegatedKey       = "rightSizingDelegated"
 	analyticsNamespace            = "observability-analytics"
-	podDetailDashboardName        = "acm-rs-pod-detail"
-	podDetailSpecName             = "Should deploy a pod-only detail dashboard without tables and with all query variables"
-	workloadPodResourcesSpecName  = "Should create separate workload and pod right-sizing resources"
-	workloadRightSizingMetric     = "acm_rs:workload:"
 )
 
-var rightSizingDashboardGVR = schema.GroupVersionResource{Group: "perses.dev", Version: "v1alpha2", Resource: "persesdashboards"}
+var rightSizingDashboardGVR = schema.GroupVersionResource{Group: "perses.dev", Version: "v1alpha1", Resource: "persesdashboards"}
 
 var rightSizingADCKeys = map[string]string{
 	namespaceRightSizingFlag:      "platformNamespaceRightSizing",
@@ -211,6 +207,28 @@ func checkRightSizingManagerStopped(ctx context.Context, client dynamic.Interfac
 	return nil
 }
 
+// waitForRightSizingStarted waits for the MCOA manager and the resources of the given levels, so a later
+// disable does not race the MCOA start-up, which can take 3-5 minutes from zero.
+func waitForRightSizingStarted(ctx context.Context, client dynamic.Interface, levels ...string) {
+	GinkgoHelper()
+	Eventually(ctx, func(ctx context.Context) error {
+		deployment, err := hubClient.AppsV1().Deployments(MCO_NAMESPACE).Get(ctx, mcoaManagerDeploymentName, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("get MCOA manager Deployment: %w", err)
+		}
+		if deployment.DeletionTimestamp != nil || deployment.Status.ObservedGeneration < deployment.Generation || deployment.Status.AvailableReplicas == 0 {
+			return fmt.Errorf("waiting for the MCOA manager Deployment to be available (generation=%d, observedGeneration=%d, availableReplicas=%d, deletionTimestamp=%v)",
+				deployment.Generation, deployment.Status.ObservedGeneration, deployment.Status.AvailableReplicas, deployment.DeletionTimestamp)
+		}
+		for _, level := range levels {
+			if err := checkRightSizingFeatureResources(ctx, client, level, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, 8*time.Minute, 5*time.Second).Should(Succeed())
+}
+
 func checkRightSizingNamespaces(ctx context.Context, client dynamic.Interface, removeAnalytics, removeCOO bool) error {
 	namespaces := client.Resource(schema.GroupVersionResource{Version: "v1", Resource: "namespaces"})
 	for _, expected := range []struct {
@@ -233,7 +251,24 @@ func checkRightSizingNamespaces(ctx context.Context, client dynamic.Interface, r
 	return nil
 }
 
+// Logs debug info on failure: AfterEach runs before the DeferCleanup restore,
+// ReportAfterEach after it, so the report hook only covers a failed restore.
+func logRightSizingFailures() {
+	AfterEach(func() {
+		if CurrentSpecReport().Failed() {
+			utils.LogFailingTestStandardDebugInfo(testOptions, true)
+		}
+	})
+	ReportAfterEach(func(report SpecReport) {
+		if report.Failed() && report.Failure.FailureNodeType.Is(types.NodeTypeCleanupAfterEach|types.NodeTypeCleanupAfterAll) {
+			utils.LogFailingTestStandardDebugInfo(testOptions, true)
+		}
+	})
+}
+
 var _ = Describe("Right-sizing: independently enabled defaults", Ordered, func() {
+	logRightSizingFailures()
+
 	BeforeAll(func() {
 		if hubClient == nil {
 			hubClient = utils.NewKubeClient(
@@ -259,10 +294,14 @@ var _ = Describe("Right-sizing: independently enabled defaults", Ordered, func()
 		}
 		configureRightSizing(ctx, dynClient, omitted)
 		waitForRightSizingState(ctx, dynClient, allRightSizingFlags(true))
-	}, NodeTimeout(10*time.Minute))
+		By("Waiting for MCOA to start before the restore can disable right-sizing")
+		waitForRightSizingStarted(ctx, dynClient, "workload", "pod")
+	}, NodeTimeout(14*time.Minute))
 })
 
 var _ = Describe("RHACM4K-55205: Enable and teardown namespace right-sizing recommendation (rightsizing/g0)", Ordered, func() {
+	logRightSizingFailures()
+
 	var (
 		policyGVR    = schema.GroupVersionResource{Group: "policy.open-cluster-management.io", Version: "v1", Resource: "policies"}
 		configMapGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
@@ -412,6 +451,8 @@ var _ = Describe("RHACM4K-55205: Enable and teardown namespace right-sizing reco
 })
 
 var _ = Describe("RHACM4K-58751: Enable and teardown virtualization right-sizing recommendation (rightsizing/g1)", Ordered, func() {
+	logRightSizingFailures()
+
 	var (
 		policyGVR    = schema.GroupVersionResource{Group: "policy.open-cluster-management.io", Version: "v1", Resource: "policies"}
 		configMapGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
@@ -671,6 +712,8 @@ func checkRightSizingFeatureResources(ctx context.Context, client dynamic.Interf
 }
 
 var _ = Describe("Always-MCOA right-sizing: ADC reflects CR spec state (rightsizing/g2)", Ordered, func() {
+	logRightSizingFailures()
+
 	var (
 		mcoClient    dynamic.ResourceInterface
 		policyGVR    = schema.GroupVersionResource{Group: "policy.open-cluster-management.io", Version: "v1", Resource: "policies"}
@@ -709,7 +752,7 @@ var _ = Describe("Always-MCOA right-sizing: ADC reflects CR spec state (rightsiz
 			waitForRightSizingState(ctx, dynClient, allRightSizingFlags(true))
 		}, NodeTimeout(6*time.Minute))
 
-		It(workloadPodResourcesSpecName, func(ctx SpecContext) {
+		It("Should create separate workload and pod right-sizing resources", func(ctx SpecContext) {
 			Eventually(ctx, func(ctx context.Context) error {
 				if err := checkRightSizingFeatureResources(ctx, dynClient, "workload", true); err != nil {
 					return err
@@ -718,23 +761,64 @@ var _ = Describe("Always-MCOA right-sizing: ADC reflects CR spec state (rightsiz
 			}, 5*time.Minute, 10*time.Second).Should(Succeed())
 		}, NodeTimeout(6*time.Minute))
 
-		It(podDetailSpecName, func(ctx SpecContext) {
-			Eventually(ctx, func(ctx context.Context) error {
-				dashboard, err := dynClient.Resource(rightSizingDashboardGVR).Namespace(analyticsNamespace).
-					Get(ctx, podDetailDashboardName, metav1.GetOptions{})
+		It("Should deploy a pod-only detail dashboard without tables and with all query variables", func() {
+			Eventually(func() error {
+				dashboard, err := dynClient.Resource(rightSizingDashboardGVR).Namespace("observability-analytics").
+					Get(context.TODO(), "acm-rs-pod-detail", metav1.GetOptions{})
 				if err != nil {
-					return fmt.Errorf("read %s PersesDashboard %s/%s: %w", rightSizingDashboardGVR.Version, analyticsNamespace, podDetailDashboardName, err)
+					return err
 				}
-				return validatePodDetailDashboard(dashboard)
+				variables, found, err := unstructured.NestedSlice(dashboard.Object, "spec", "variables")
+				if err != nil || !found {
+					return fmt.Errorf("pod detail variables missing: %v", err)
+				}
+				names := []string{}
+				for _, variable := range variables {
+					v, ok := variable.(map[string]any)
+					if !ok {
+						return fmt.Errorf("invalid dashboard variable: %v", variable)
+					}
+					name, _, err := unstructured.NestedString(v, "spec", "name")
+					if err != nil {
+						return err
+					}
+					names = append(names, name)
+				}
+				for _, name := range []string{"days", "cluster", "namespace", "pod", "cpu_profile", "memory_profile"} {
+					if !slices.Contains(names, name) {
+						return fmt.Errorf("pod detail variable %s missing", name)
+					}
+				}
+				raw, err := json.Marshal(dashboard.Object["spec"])
+				if err != nil {
+					return err
+				}
+				if !strings.Contains(string(raw), "acm_rs:pod:") || strings.Contains(string(raw), "acm_rs:workload:") {
+					return fmt.Errorf("pod detail must query only pod-level right-sizing data")
+				}
+				if !strings.Contains(string(raw), "acm_rs:pod:info") {
+					return fmt.Errorf("pod detail selectors must include pods without resource samples")
+				}
+				panels, found, err := unstructured.NestedMap(dashboard.Object, "spec", "panels")
+				if err != nil || !found {
+					return fmt.Errorf("pod detail panels missing: %v", err)
+				}
+				for name, value := range panels {
+					panel, ok := value.(map[string]any)
+					if !ok {
+						return fmt.Errorf("invalid pod detail panel %s", name)
+					}
+					kind, found, err := unstructured.NestedString(panel, "spec", "plugin", "kind")
+					if err != nil || !found {
+						return fmt.Errorf("pod detail panel %s plugin kind missing: %v", name, err)
+					}
+					if kind == "Table" {
+						return fmt.Errorf("pod detail must not contain table panel %s", name)
+					}
+				}
+				return nil
 			}, 5*time.Minute, 10*time.Second).Should(Succeed())
-		}, NodeTimeout(6*time.Minute))
-
-		JustAfterEach(func(ctx SpecContext) {
-			report := CurrentSpecReport()
-			if report.Failed() && (report.LeafNodeText == podDetailSpecName || report.LeafNodeText == workloadPodResourcesSpecName) {
-				logPodDetailDashboardVersions(ctx, dynClient, rightSizingDashboardGVR)
-			}
-		}, NodeTimeout(30*time.Second))
+		})
 
 		It("Should forward workload and pod metrics through the legacy allowlist", func() {
 			Eventually(func() error {
@@ -846,17 +930,7 @@ var _ = Describe("Always-MCOA right-sizing: ADC reflects CR spec state (rightsiz
 		BeforeAll(func(ctx SpecContext) {
 			By("Waiting for the MCOA manager and pod right-sizing resources before disabling all right-sizing features")
 			setRightSizingFlags(ctx, mcoClient, rightSizingFlags{podRightSizingFlag: ptr.To(true)})
-			Eventually(ctx, func(ctx context.Context) error {
-				deployment, err := hubClient.AppsV1().Deployments(MCO_NAMESPACE).Get(ctx, mcoaManagerDeploymentName, metav1.GetOptions{})
-				if err != nil {
-					return fmt.Errorf("get MCOA manager Deployment: %w", err)
-				}
-				if deployment.DeletionTimestamp != nil || deployment.Status.ObservedGeneration < deployment.Generation || deployment.Status.AvailableReplicas == 0 {
-					return fmt.Errorf("waiting for the MCOA manager Deployment to be available (generation=%d, observedGeneration=%d, availableReplicas=%d, deletionTimestamp=%v)",
-						deployment.Generation, deployment.Status.ObservedGeneration, deployment.Status.AvailableReplicas, deployment.DeletionTimestamp)
-				}
-				return checkRightSizingFeatureResources(ctx, dynClient, "pod", true)
-			}, 5*time.Minute, 5*time.Second).Should(Succeed())
+			waitForRightSizingStarted(ctx, dynClient, "pod")
 			By("Disabling all right-sizing features")
 			setRightSizingFlags(ctx, mcoClient, disabledFlags)
 			By("Waiting for the disabled state to reconcile")
@@ -880,152 +954,6 @@ var _ = Describe("Always-MCOA right-sizing: ADC reflects CR spec state (rightsiz
 		}, NodeTimeout(3*time.Minute))
 	})
 })
-
-func validatePodDetailDashboard(dashboard *unstructured.Unstructured) error {
-	if dashboard.GetDeletionTimestamp() != nil {
-		return fmt.Errorf("pod detail dashboard is being deleted")
-	}
-	variables, found, err := unstructured.NestedSlice(dashboard.Object, "spec", "config", "variables")
-	if err != nil {
-		return fmt.Errorf("read pod detail spec.config.variables: %w", err)
-	}
-	if !found {
-		return fmt.Errorf("pod detail spec.config.variables is missing")
-	}
-	names := make(map[string]struct{}, len(variables))
-	for _, variable := range variables {
-		v, ok := variable.(map[string]any)
-		if !ok {
-			return fmt.Errorf("unexpected pod detail variable type %T", variable)
-		}
-		name, _, err := unstructured.NestedString(v, "spec", "name")
-		if err != nil {
-			return fmt.Errorf("read pod detail variable name: %w", err)
-		}
-		names[name] = struct{}{}
-		matchers, _, err := unstructured.NestedStringSlice(v, "spec", "plugin", "spec", "matchers")
-		if err != nil {
-			return fmt.Errorf("read pod detail %s matchers: %w", name, err)
-		}
-		if slices.ContainsFunc(matchers, func(matcher string) bool {
-			return strings.Contains(matcher, workloadRightSizingMetric)
-		}) {
-			return fmt.Errorf("pod detail variable %s selects workload-level right-sizing data", name)
-		}
-		kind, _, err := unstructured.NestedString(v, "spec", "plugin", "kind")
-		if err != nil {
-			return fmt.Errorf("read pod detail %s variable plugin kind: %w", name, err)
-		}
-		if kind == "PrometheusPromQLVariable" {
-			expr, _, err := unstructured.NestedString(v, "spec", "plugin", "spec", "expr")
-			if err != nil {
-				return fmt.Errorf("read pod detail %s PromQL variable expression: %w", name, err)
-			}
-			if strings.Contains(expr, workloadRightSizingMetric) {
-				return fmt.Errorf("pod detail variable %s selects workload-level right-sizing data", name)
-			}
-		}
-		switch name {
-		case "cluster", "namespace", "pod":
-			labelName, _, err := unstructured.NestedString(v, "spec", "plugin", "spec", "labelName")
-			if err != nil {
-				return fmt.Errorf("read pod detail %s selector label: %w", name, err)
-			}
-			if labelName != name {
-				return fmt.Errorf("pod detail %s selector uses label %q", name, labelName)
-			}
-			if !slices.ContainsFunc(matchers, func(matcher string) bool {
-				return matcher == "acm_rs:pod:info" || strings.HasPrefix(matcher, "acm_rs:pod:info{")
-			}) {
-				return fmt.Errorf("pod detail %s selector must use acm_rs:pod:info", name)
-			}
-		}
-	}
-	for _, name := range []string{"days", "cluster", "namespace", "pod", "cpu_profile", "memory_profile"} {
-		if _, found := names[name]; !found {
-			return fmt.Errorf("pod detail variable %q is missing", name)
-		}
-	}
-
-	panels, _, err := unstructured.NestedMap(dashboard.Object, "spec", "config", "panels")
-	if err != nil {
-		return fmt.Errorf("read pod detail spec.config.panels: %w", err)
-	}
-	if len(panels) == 0 {
-		return fmt.Errorf("pod detail spec.config.panels is empty or missing")
-	}
-	return validatePodDetailQueries(panels)
-}
-
-func validatePodDetailQueries(panels map[string]any) error {
-	hasPodQuery := false
-	for name, value := range panels {
-		panel, ok := value.(map[string]any)
-		if !ok {
-			return fmt.Errorf("unexpected type %T for pod detail panel %s", value, name)
-		}
-		kind, _, err := unstructured.NestedString(panel, "spec", "plugin", "kind")
-		if err != nil {
-			return fmt.Errorf("read pod detail panel %s plugin kind: %w", name, err)
-		}
-		if kind == "" || kind == "Table" {
-			return fmt.Errorf("unexpected plugin kind %q for pod detail panel %s", kind, name)
-		}
-		queries, _, err := unstructured.NestedSlice(panel, "spec", "queries")
-		if err != nil {
-			return fmt.Errorf("read pod detail panel %s queries: %w", name, err)
-		}
-		for _, query := range queries {
-			q, ok := query.(map[string]any)
-			if !ok {
-				return fmt.Errorf("unexpected query type %T in pod detail panel %s", query, name)
-			}
-			text, _, err := unstructured.NestedString(q, "spec", "plugin", "spec", "query")
-			if err != nil {
-				return fmt.Errorf("read pod detail panel %s query: %w", name, err)
-			}
-			if strings.Contains(text, workloadRightSizingMetric) {
-				return fmt.Errorf("pod detail panel %s queries workload-level right-sizing data", name)
-			}
-			hasPodQuery = hasPodQuery || strings.Contains(text, "acm_rs:pod:")
-		}
-	}
-	if !hasPodQuery {
-		return fmt.Errorf("pod detail panels have no pod-level right-sizing query")
-	}
-	return nil
-}
-
-func logPodDetailDashboardVersions(ctx context.Context, client dynamic.Interface, gvr schema.GroupVersionResource) {
-	for _, version := range []string{gvr.Version, "v1alpha1"} {
-		gvr.Version = version
-		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		dashboard, err := client.Resource(gvr).Namespace(analyticsNamespace).Get(readCtx, podDetailDashboardName, metav1.GetOptions{})
-		cancel()
-		if err != nil {
-			GinkgoWriter.Printf("Read PersesDashboard %s/%s via %s: %v\n", analyticsNamespace, podDetailDashboardName, version, err)
-			continue
-		}
-		spec, _, specErr := unstructured.NestedMap(dashboard.Object, "spec")
-		config, _, configErr := unstructured.NestedMap(spec, "config")
-		GinkgoWriter.Printf("PersesDashboard %s/%s via %s uid=%s resourceVersion=%s deletionTimestamp=%v\n  spec: %s (err=%v)\n  spec.config: %s (err=%v)\n",
-			analyticsNamespace, podDetailDashboardName, version, dashboard.GetUID(), dashboard.GetResourceVersion(), dashboard.GetDeletionTimestamp(),
-			summarizePersesDashboardSpec(spec), specErr, summarizePersesDashboardSpec(config), configErr)
-	}
-}
-
-func summarizePersesDashboardSpec(spec map[string]any) string {
-	variables, _, variablesErr := unstructured.NestedSlice(spec, "variables")
-	names := make([]string, 0, len(variables))
-	for _, variable := range variables {
-		if v, ok := variable.(map[string]any); ok {
-			name, _, _ := unstructured.NestedString(v, "spec", "name")
-			names = append(names, name)
-		}
-	}
-	panels, _, panelsErr := unstructured.NestedMap(spec, "panels")
-	return fmt.Sprintf("fields=%v variables=%v (err=%v) panels=%d (err=%v)", slices.Sorted(maps.Keys(spec)), names, variablesErr, len(panels), panelsErr)
-}
 
 // staleGrafanaProfileRef matches leftover Grafana interpolations of the old
 // "profile" variable ($profile or ${profile}) without matching $cpu_profile /

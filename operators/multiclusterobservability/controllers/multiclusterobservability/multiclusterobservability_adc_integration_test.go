@@ -38,10 +38,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
-// TestIntegrationRefreshKeptADC checks the refresh of the kept AddOnDeploymentConfig
-// against a real API server. The fake client cannot cover it: it does not track
-// managedFields like the API server, so an older analytics controller's Update never
-// sends the deployer down its legacy-ownership path there.
+// TestIntegrationRefreshKeptADC checks the kept-ADC refresh on a real API server: the fake
+// client does not track managedFields, so it never reaches the deployer's legacy-ownership path.
 func TestIntegrationRefreshKeptADC(t *testing.T) {
 	// Use the templates path of the other integration tests: the template renderer
 	// reads it only once per test binary.
