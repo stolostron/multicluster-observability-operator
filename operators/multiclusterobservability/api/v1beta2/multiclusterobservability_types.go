@@ -204,13 +204,6 @@ type PlatformRightSizingRecommendationSpec struct {
 	// +optional
 	// +kubebuilder:validation:Optional
 	Enabled bool `json:"enabled,omitempty"`
-
-	// NamespaceBinding defines the namespace where all the required resources are created.
-	// The default namespace is `open-cluster-management-global-set
-	//
-	// +optional
-	// +kubebuilder:validation:Optional
-	NamespaceBinding string `json:"namespaceBinding,omitempty"`
 }
 
 // ClusterLogForwarderSpec defines the spec for the addon to collect and forward logs

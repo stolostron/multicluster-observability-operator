@@ -10793,11 +10793,6 @@ spec:
                                 description: Enabled defines a flag to enable/disable
                                   the right-sizing feature for the Analytics.
                                 type: boolean
-                              namespaceBinding:
-                                description: |-
-                                  NamespaceBinding defines the namespace where all the required resources are created.
-                                  The default namespace is `open-cluster-management-global-set
-                                type: string
                             type: object
                           podRightSizingRecommendation:
                             description: |-
@@ -10808,11 +10803,6 @@ spec:
                                 description: Enabled defines a flag to enable/disable
                                   the right-sizing feature for the Analytics.
                                 type: boolean
-                              namespaceBinding:
-                                description: |-
-                                  NamespaceBinding defines the namespace where all the required resources are created.
-                                  The default namespace is `open-cluster-management-global-set
-                                type: string
                             type: object
                           virtualizationRightSizingRecommendation:
                             description: Feature to enable virtualization right-sizing
@@ -10822,11 +10812,6 @@ spec:
                                 description: Enabled defines a flag to enable/disable
                                   the right-sizing feature for the Analytics.
                                 type: boolean
-                              namespaceBinding:
-                                description: |-
-                                  NamespaceBinding defines the namespace where all the required resources are created.
-                                  The default namespace is `open-cluster-management-global-set
-                                type: string
                             type: object
                           workloadRightSizingRecommendation:
                             description: |-
@@ -10837,11 +10822,6 @@ spec:
                                 description: Enabled defines a flag to enable/disable
                                   the right-sizing feature for the Analytics.
                                 type: boolean
-                              namespaceBinding:
-                                description: |-
-                                  NamespaceBinding defines the namespace where all the required resources are created.
-                                  The default namespace is `open-cluster-management-global-set
-                                type: string
                             type: object
                         type: object
                       logs:
