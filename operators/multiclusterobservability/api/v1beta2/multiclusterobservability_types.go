@@ -219,9 +219,13 @@ type PlatformRightSizingRecommendationSpec struct {
 	// +kubebuilder:validation:Optional
 	Enabled bool `json:"enabled,omitempty"`
 
-	// NamespaceBinding defines the namespace where all the required resources are created.
-	// The default namespace is `open-cluster-management-global-set
+	// NamespaceBinding is deprecated. It no longer selects clusters or decides
+	// where right-sizing resources are created. Cluster selection is configured
+	// via placementConfiguration in the right-sizing ConfigMaps. The value is
+	// read only to delete unlabeled pre-GA Policy resources during upgrade.
+	// The field is retained for ACM 5.1 compatibility and will be removed.
 	//
+	// Deprecated: use placementConfiguration in the right-sizing ConfigMap.
 	// +optional
 	// +kubebuilder:validation:Optional
 	NamespaceBinding string `json:"namespaceBinding,omitempty"`
