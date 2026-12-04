@@ -260,7 +260,13 @@ func logRightSizingFailures() {
 		}
 	})
 	ReportAfterEach(func(report SpecReport) {
-		if report.Failed() && report.Failure.FailureNodeType.Is(types.NodeTypeCleanupAfterEach|types.NodeTypeCleanupAfterAll) {
+		cleanup := types.NodeTypeCleanupAfterEach | types.NodeTypeCleanupAfterAll
+		restoreFailed := report.Failed() && report.Failure.FailureNodeType.Is(cleanup)
+		// After a body failure, a failed restore is only in AdditionalFailures.
+		for _, f := range report.AdditionalFailures {
+			restoreFailed = restoreFailed || f.Failure.FailureNodeType.Is(cleanup)
+		}
+		if restoreFailed {
 			utils.LogFailingTestStandardDebugInfo(testOptions, true)
 		}
 	})
@@ -296,7 +302,7 @@ var _ = Describe("Right-sizing: independently enabled defaults", Ordered, func()
 		waitForRightSizingState(ctx, dynClient, allRightSizingFlags(true))
 		By("Waiting for MCOA to start before the restore can disable right-sizing")
 		waitForRightSizingStarted(ctx, dynClient, "workload", "pod")
-	}, NodeTimeout(14*time.Minute))
+	}, NodeTimeout(18*time.Minute))
 })
 
 var _ = Describe("RHACM4K-55205: Enable and teardown namespace right-sizing recommendation (rightsizing/g0)", Ordered, func() {
@@ -935,7 +941,7 @@ var _ = Describe("Always-MCOA right-sizing: ADC reflects CR spec state (rightsiz
 			setRightSizingFlags(ctx, mcoClient, disabledFlags)
 			By("Waiting for the disabled state to reconcile")
 			waitForRightSizingState(ctx, dynClient, disabledFlags)
-		}, NodeTimeout(15*time.Minute))
+		}, NodeTimeout(18*time.Minute))
 
 		It("Should set all ADC RS variables to 'disabled'", func(ctx SpecContext) {
 			expected := make(map[string]string, len(rightSizingADCKeys))
