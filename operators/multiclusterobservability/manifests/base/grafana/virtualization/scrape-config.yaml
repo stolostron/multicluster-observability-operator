@@ -20,8 +20,13 @@ spec:
     - '{__name__="descheduler:nodepressure:cpu:avg1m"}'
     - '{__name__="kube_node_labels"}'
     - '{__name__="kube_node_role"}'
+    - '{__name__="kube_persistentvolumeclaim_resource_requests_storage_bytes"}'
     - '{__name__="kube_pod_labels",label_vm_kubevirt_io_name!=""}'
     - '{__name__="kube_pod_resource_request",resource="memory"}'
+    - '{__name__="kubevirt_cdi_pvc_allocated_size_bytes"}'
+    - '{__name__="kubevirt_cdi_pvc_filesystem_overhead_bytes"}'
+    - '{__name__="kubevirt_cdi_pvc_original_requested_size_bytes"}'
+    - '{__name__="kubevirt_cdi_storageprofile_info"}'
     - '{__name__="kubevirt_hco_system_health_status"}'
     - '{__name__="kubevirt_hyperconverged_operator_health_status"}'
     - '{__name__="kubevirt_vm_cpu_usage_seconds_total"}'
@@ -72,6 +77,12 @@ spec:
     - '{__name__="machine_cpu_cores"}'
     - '{__name__="container_memory_rss",id="/system.slice"}'
   metricRelabelings:
+  # CDI's ServiceMonitor can leave the claim namespace in exported_namespace.
+  - sourceLabels: [__name__, exported_namespace]
+    regex: kubevirt_cdi_pvc_(allocated_size|filesystem_overhead|original_requested_size)_bytes;(.+)
+    targetLabel: namespace
+    replacement: "$2"
+    action: replace
   - sourceLabels: [__name__, id]
     regex: container_memory_rss;(/system\.slice)
     targetLabel: cgroup_id
