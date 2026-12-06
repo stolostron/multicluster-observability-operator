@@ -23,6 +23,7 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	monitoringv1alpha1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1alpha1"
 	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
+	rsutility "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/analytics/rightsizing/rs-utility"
 	placementctrl "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/placementrule"
 	certctrl "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/certificates"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/config"
@@ -351,7 +352,17 @@ func (r *MultiClusterObservabilityReconciler) Reconcile(ctx context.Context, req
 		}
 	}
 
-	if !rendering.MCOAEnabled(instance) && !rendering.RightSizingEnabled(instance) {
+	mcoaOff := !rendering.MCOAEnabled(instance) && !rendering.RightSizingEnabled(instance)
+	if mcoaOff && rendering.RightSizingConfigured(instance) {
+		// The typed CR reads an omitted RS flag as false until the cache has the default analytics
+		// persists, so the stored CR decides; otherwise that window tears MCOA down.
+		rsOn, err := r.storedRightSizingEnabled(ctx, instance.GetName())
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		mcoaOff = !rsOn
+	}
+	if mcoaOff {
 		// Explicitly delete the CMA so the addon framework cleans up ManagedClusterAddons
 		// and ManifestWorks on spokes. MCOAResources() skips CMA when DisableCMAORender
 		// is set (to preserve user annotations during normal operation), but during cleanup
@@ -360,18 +371,35 @@ func (r *MultiClusterObservabilityReconciler) Reconcile(ctx context.Context, req
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+
+		namespace, labels := renderer.NamespaceAndLabels()
+		mcoaResources, err := renderer.MCOAResources(ctx, namespace, labels)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to list MCOA resources in namespace %s: %w", namespace, err)
+		}
+
+		// Refresh the kept ADC on every pass, also during the teardown. Only this controller writes its
+		// RS variables, and a pass that read the CR before right-sizing went off may have left "enabled".
+		if rendering.RightSizingConfigured(instance) {
+			if err := r.refreshKeptMCOAAddOnDeploymentConfig(ctx, instance, mcoaResources); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		if requeue {
 			return res, nil
 		}
 
-		namespace, labels := renderer.NamespaceAndLabels()
-		toDelete, err := renderer.MCOAResources(ctx, namespace, labels)
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to list MCOA resources for deletion in namespace %s: %w", namespace, err)
+		// MCOA's own delete of the rs-*-config ConfigMaps needs the CMA, which is gone now. Without a
+		// platform block the defaults turn right-sizing back on, so they stay.
+		if rendering.RightSizingConfigured(instance) {
+			if err := rsutility.CleanupRSResourcesByLabel(ctx, r.Client); err != nil {
+				return ctrl.Result{}, fmt.Errorf("rs - failed to cleanup right-sizing resources: %w", err)
+			}
 		}
-		for _, res := range toDelete {
+
+		for _, res := range mcoaResources {
 			// Keep the AddOnDeploymentConfig when right-sizing has been configured
-			// (even with all RS features disabled): the analytics controller syncs its
+			// (even with all RS features disabled): the refresh above sets its
 			// RS variables to explicit "disabled" values (MCOA auto-enables right-sizing
 			// when the variables are absent, so deleting the ADC would fail open), and
 			// the ADC is GC'd with the MCO CR via its ownerReference. Never-configured
@@ -1286,6 +1314,56 @@ func syncMCOACMAGrafanaLink(
 		return c.Update(ctx, cmao)
 	}
 
+	return nil
+}
+
+// storedRightSizingEnabled reports whether any RS flag is on in the MCO CR read from the API server
+// (unstructured reads skip the cache), with omitted flags at their defaults.
+func (r *MultiClusterObservabilityReconciler) storedRightSizingEnabled(ctx context.Context, name string) (bool, error) {
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(mcov1beta2.GroupVersion.WithKind("MultiClusterObservability"))
+	if err := r.Client.Get(ctx, types.NamespacedName{Name: name}, u); err != nil {
+		return false, fmt.Errorf("failed to read the MCO CR %s: %w", name, err)
+	}
+	flags, _ := rsutility.RightSizingFlagsWithDefaults(u)
+	return flags.AnyEnabled(), nil
+}
+
+// refreshKeptMCOAAddOnDeploymentConfig re-applies the rendered ADC while MCOA is off, so the
+// right-sizing variables of the kept ADC follow the CR. A missing ADC is skipped.
+func (r *MultiClusterObservabilityReconciler) refreshKeptMCOAAddOnDeploymentConfig(
+	ctx context.Context,
+	instance *mcov1beta2.MultiClusterObservability,
+	mcoaResources []*unstructured.Unstructured,
+) error {
+	for _, res := range mcoaResources {
+		if res.GetKind() != "AddOnDeploymentConfig" {
+			continue
+		}
+		current := &unstructured.Unstructured{}
+		current.SetGroupVersionKind(res.GroupVersionKind())
+		err := r.Client.Get(ctx, types.NamespacedName{Name: res.GetName(), Namespace: res.GetNamespace()}, current)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("failed to get %s %s/%s: %w", res.GetKind(), res.GetNamespace(), res.GetName(), err)
+		}
+		// Keep the controller reference, or the apply drops it and the ADC is no longer
+		// garbage-collected with the MCO CR.
+		if err := controllerutil.SetControllerReference(instance, res, r.Scheme); err != nil {
+			return fmt.Errorf("failed to set the controller reference on %s %s/%s: %w", res.GetKind(), res.GetNamespace(), res.GetName(), err)
+		}
+		// Apply directly, not through the deployer: an RS variable Update left by an older analytics
+		// controller reads there as legacy ownership, and its migration resets user changes to the ADC.
+		if err := r.Client.Apply(ctx, client.ApplyConfigurationFromUnstructured(res), client.ForceOwnership,
+			client.FieldOwner(config.GetMonitoringCRName())); err != nil {
+			return fmt.Errorf("failed to refresh %s %s/%s: %w", res.GetKind(), res.GetNamespace(), res.GetName(), err)
+		}
+		if res.GetResourceVersion() != current.GetResourceVersion() {
+			log.Info("Refreshed the kept AddOnDeploymentConfig", "namespace", res.GetNamespace(), "name", res.GetName())
+		}
+	}
 	return nil
 }
 

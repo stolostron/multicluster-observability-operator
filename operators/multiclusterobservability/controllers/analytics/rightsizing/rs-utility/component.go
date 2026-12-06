@@ -63,7 +63,7 @@ func GetComponentConfig(mco *mcov1beta2.MultiClusterObservability, componentType
 
 // CleanupRSResourcesByLabel deletes all right-sizing resources across namespaces using the managed-by label.
 // This catches resources that may have been created in a different namespace due to NamespaceBinding changes.
-// ConfigMaps are included — use this only in full deletion (MCO CR deleted).
+// ConfigMaps are included — use this only in full deletion (MCO CR deleted) or after the all-off MCOA teardown wait.
 func CleanupRSResourcesByLabel(ctx context.Context, c client.Client) error {
 	log.Info("rs - label-based cleanup of all right-sizing resources")
 	labelSelector := client.MatchingLabels{RSManagedByLabel: RSManagedByValue}

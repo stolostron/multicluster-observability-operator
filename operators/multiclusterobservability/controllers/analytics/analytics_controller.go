@@ -14,6 +14,7 @@ import (
 	"github.com/go-logr/logr"
 	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
 	rightsizingctrl "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/analytics/rightsizing"
+	rsutility "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/analytics/rightsizing/rs-utility"
 	mcoctrl "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/controllers/multiclusterobservability"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/config"
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/util"
@@ -162,11 +163,7 @@ func (r *AnalyticsReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		r.migrationDone = true
 	}
 
-	// Sync MCO CR's right-sizing state to ADC so MCOA knows what to deploy.
-	if err := r.syncRightSizingStateToADC(ctx, instance, true, reqLogger); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to sync RS state to ADC for MCOA: %w", err)
-	}
-
+	// The main controller writes the ADC right-sizing variables; a second writer here flaps the ADC.
 	return ctrl.Result{}, nil
 }
 
@@ -189,35 +186,17 @@ func (r *AnalyticsReconciler) ensureRightSizingDefaults(ctx context.Context, ins
 		return instance, nil
 	}
 	// Check if the fields already exist
-	nsEnabled, nsFound, _ := unstructured.NestedBool(u.Object,
-		"spec", "capabilities", "platform", "analytics", "namespaceRightSizingRecommendation", "enabled")
-	virtEnabled, virtFound, _ := unstructured.NestedBool(u.Object,
-		"spec", "capabilities", "platform", "analytics", "virtualizationRightSizingRecommendation", "enabled")
-	workloadEnabled, workloadFound, _ := unstructured.NestedBool(u.Object,
-		"spec", "capabilities", "platform", "analytics", "workloadRightSizingRecommendation", "enabled")
-	podEnabled, podFound, _ := unstructured.NestedBool(u.Object,
-		"spec", "capabilities", "platform", "analytics", "podRightSizingRecommendation", "enabled")
-	// Workload and pod right-sizing inherit their one-time default from namespace
-	// RS when not explicitly configured. This keeps a hub that disabled namespace
-	// RS from getting workload/pod enabled unexpectedly, while fresh installs
-	// still enable everything.
-	nsEffective := !nsFound || nsEnabled
-	if !workloadFound {
-		workloadEnabled = nsEffective
-	}
-	if !podFound {
-		podEnabled = nsEffective
-	}
+	flags, found := rsutility.RightSizingFlagsWithDefaults(u)
 
 	// Only patch if at least one field is missing
-	if !nsFound || !virtFound || !workloadFound || !podFound {
+	if !found.Namespace || !found.Virtualization || !found.Workload || !found.Pod {
 		// Namespace and virtualization default to true; workload and pod use the
 		// values resolved above (inherited from namespace).
 		analytics := map[string]any{
-			"namespaceRightSizingRecommendation":      map[string]any{"enabled": !nsFound || nsEnabled},
-			"virtualizationRightSizingRecommendation": map[string]any{"enabled": !virtFound || virtEnabled},
-			"workloadRightSizingRecommendation":       map[string]any{"enabled": workloadEnabled},
-			"podRightSizingRecommendation":            map[string]any{"enabled": podEnabled},
+			"namespaceRightSizingRecommendation":      map[string]any{"enabled": flags.Namespace},
+			"virtualizationRightSizingRecommendation": map[string]any{"enabled": flags.Virtualization},
+			"workloadRightSizingRecommendation":       map[string]any{"enabled": flags.Workload},
+			"podRightSizingRecommendation":            map[string]any{"enabled": flags.Pod},
 		}
 		patchData := map[string]any{
 			"spec": map[string]any{
@@ -238,7 +217,7 @@ func (r *AnalyticsReconciler) ensureRightSizingDefaults(ctx context.Context, ins
 			return instance, fmt.Errorf("failed to persist default analytics right-sizing flags: %w", err)
 		}
 		reqLogger.Info("Persisted missing right-sizing defaults",
-			"workload", workloadEnabled, "pod", podEnabled)
+			"workload", flags.Workload, "pod", flags.Pod)
 
 		// Apply defaults directly to the in-memory instance so downstream callers
 		// see updated values even if the informer cache is stale.
@@ -248,14 +227,14 @@ func (r *AnalyticsReconciler) ensureRightSizingDefaults(ctx context.Context, ins
 		if instance.Spec.Capabilities.Platform == nil {
 			instance.Spec.Capabilities.Platform = &mcov1beta2.PlatformCapabilitiesSpec{}
 		}
-		if !nsFound {
+		if !found.Namespace {
 			instance.Spec.Capabilities.Platform.Analytics.NamespaceRightSizingRecommendation.Enabled = true
 		}
-		if !virtFound {
+		if !found.Virtualization {
 			instance.Spec.Capabilities.Platform.Analytics.VirtualizationRightSizingRecommendation.Enabled = true
 		}
-		instance.Spec.Capabilities.Platform.Analytics.WorkloadRightSizingRecommendation.Enabled = workloadEnabled
-		instance.Spec.Capabilities.Platform.Analytics.PodRightSizingRecommendation.Enabled = podEnabled
+		instance.Spec.Capabilities.Platform.Analytics.WorkloadRightSizingRecommendation.Enabled = flags.Workload
+		instance.Spec.Capabilities.Platform.Analytics.PodRightSizingRecommendation.Enabled = flags.Pod
 	}
 	return instance, nil
 }
