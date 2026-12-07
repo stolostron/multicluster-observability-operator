@@ -91,3 +91,9 @@ oc -n "$NAMESPACE" rollout status \
 oc -n "$NAMESPACE" get deployment \
   multiclusterhub-operator multicluster-observability-operator \
   -o 'custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[*].image'
+
+# CSV and deployment readiness do not verify the permissions granted to MCO.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+if ! "$script_dir/log-mco-rbac.sh" post-upgrade; then
+  echo "Could not save the post-upgrade MCO RBAC diagnostics" >&2
+fi

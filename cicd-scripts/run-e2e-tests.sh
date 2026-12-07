@@ -38,6 +38,7 @@ fi
 # Upgrade ACM to such that we get recent MCO bundle (as deployed through ACM)
 if [[ -z ${IS_KIND_ENV} ]]; then
   "${ROOTDIR}/cicd-scripts/upgrade-acm.sh"
+  export MCO_RBAC_DIAGNOSTICS_SCRIPT="${ROOTDIR}/cicd-scripts/log-mco-rbac.sh"
 fi
 kubecontext=$(kubectl config current-context)
 cluster_name="local-cluster"
