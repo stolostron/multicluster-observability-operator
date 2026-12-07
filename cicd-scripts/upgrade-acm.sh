@@ -2,13 +2,12 @@
 
 set -euo pipefail
 
-# Required: ACM_IMG, PUBLISHER, TARGET_CSV_VERSION (for example, v2.17.4-managedlogstore)
+# Keep ACM_IMG and TARGET_CSV aligned with the bundle's exact CSV name in the catalog channel.
 # Optional: ACM_CHANNEL (defaults to the installed ACM major.minor release channel)
 #           CATALOG_SOURCE_NAME (defaults to acm-managed-logstore-<major><minor>)
-# Happy path
 ACM_IMG='quay.io/rh-ee-dbuchana/acm-dev-catalog:managed-logstore-rbac-5.0.1-amd64'
 PUBLISHER='cicd'
-TARGET_CSV='advanced-cluster-management.v5.0.1-managedlogstore'
+TARGET_CSV='advanced-cluster-management.v5.0.1-managedlogstore-1'
 
 NAMESPACE=open-cluster-management
 CATALOG_NAMESPACE=openshift-marketplace
