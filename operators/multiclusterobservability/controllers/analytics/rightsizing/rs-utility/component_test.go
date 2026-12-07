@@ -38,24 +38,25 @@ func rsLabeledMeta(name, namespace string) metav1.ObjectMeta {
 	}
 }
 
-// TestCleanupLegacyPolicyResourcesByName verifies unlabeled pre-GA resources are deleted from the historical namespace.
+// TestCleanupLegacyPolicyResourcesByName verifies unlabeled pre-GA resources are deleted from the namespace and virtualization namespaces separately.
 func TestCleanupLegacyPolicyResourcesByName(t *testing.T) {
 	scheme := setupRSUtilityScheme(t)
 
-	ns := DefaultNamespace
+	nsNS := DefaultNamespace
+	virtNS := "virt-binding"
 
-	// Pre-create the well-known legacy resources in the historical namespace.
+	// Distinct namespaces catch a mix-up between the namespace and virtualization cleanup targets.
 	objects := []client.Object{
-		&policyv1.Policy{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPolicyName, Namespace: ns}},
-		&policyv1.PlacementBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPlacementBindingName, Namespace: ns}},
-		&clusterv1beta1.Placement{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPlacementName, Namespace: ns}},
-		&policyv1.Policy{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPolicyName, Namespace: ns}},
-		&policyv1.PlacementBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPlacementBindingName, Namespace: ns}},
-		&clusterv1beta1.Placement{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPlacementName, Namespace: ns}},
+		&policyv1.Policy{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPolicyName, Namespace: nsNS}},
+		&policyv1.PlacementBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPlacementBindingName, Namespace: nsNS}},
+		&clusterv1beta1.Placement{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPlacementName, Namespace: nsNS}},
+		&policyv1.Policy{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPolicyName, Namespace: virtNS}},
+		&policyv1.PlacementBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPlacementBindingName, Namespace: virtNS}},
+		&clusterv1beta1.Placement{ObjectMeta: metav1.ObjectMeta{Name: legacyVirtPlacementName, Namespace: virtNS}},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 
-	require.NoError(t, CleanupLegacyPolicyResourcesByName(context.TODO(), c, ns, ns))
+	require.NoError(t, CleanupLegacyPolicyResourcesByName(context.TODO(), c, nsNS, virtNS))
 
 	// All 6 resources must be deleted
 	for _, obj := range objects {

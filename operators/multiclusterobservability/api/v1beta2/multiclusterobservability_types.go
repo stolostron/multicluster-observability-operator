@@ -221,8 +221,9 @@ type PlatformRightSizingRecommendationSpec struct {
 
 	// NamespaceBinding is deprecated. It no longer selects clusters or decides
 	// where right-sizing resources are created. Cluster selection is configured
-	// via placementConfiguration in the right-sizing ConfigMaps. The value is
-	// read only to delete unlabeled pre-GA Policy resources during upgrade.
+	// via placementConfiguration in the right-sizing ConfigMaps. For the namespace
+	// and virtualization blocks only, the value is read to delete unlabeled pre-GA
+	// Policy resources during upgrade; it is ignored for workload and pod.
 	// The field is retained for ACM 5.1 compatibility and will be removed.
 	//
 	// Deprecated: use placementConfiguration in the right-sizing ConfigMap.

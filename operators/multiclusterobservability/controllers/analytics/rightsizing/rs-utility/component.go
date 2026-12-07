@@ -44,11 +44,14 @@ func LegacyPolicyNamespaces(mco *mcov1beta2.MultiClusterObservability) (string, 
 		return nsNS, virtNS
 	}
 	analytics := mco.Spec.Capabilities.Platform.Analytics
-	if binding := analytics.NamespaceRightSizingRecommendation.NamespaceBinding; binding != "" {
-		nsNS = binding
+	// SA1019: these reads are the remaining use of the deprecated field, limited to unlabeled pre-GA Policy cleanup.
+	nsBinding := analytics.NamespaceRightSizingRecommendation.NamespaceBinding        //nolint:staticcheck
+	virtBinding := analytics.VirtualizationRightSizingRecommendation.NamespaceBinding //nolint:staticcheck
+	if nsBinding != "" {
+		nsNS = nsBinding
 	}
-	if binding := analytics.VirtualizationRightSizingRecommendation.NamespaceBinding; binding != "" {
-		virtNS = binding
+	if virtBinding != "" {
+		virtNS = virtBinding
 	}
 	return nsNS, virtNS
 }
