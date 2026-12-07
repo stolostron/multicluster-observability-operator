@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -1347,6 +1348,19 @@ var _ = Describe("Observability Addon (MCOA)", Ordered, func() {
 				By("Disabling managed logging on the MCO CR", func() {
 					Expect(utils.SetMCOAManagedLogging(testOptions, false)).NotTo(HaveOccurred())
 				})
+			})
+
+			JustAfterEach(func() {
+				if script := os.Getenv("MCO_RBAC_DIAGNOSTICS_SCRIPT"); script != "" && CurrentSpecReport().Failed() {
+					// Collect a snapshot before AfterAll changes the managed logging configuration.
+					ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+					defer cancel()
+					cmd := exec.CommandContext(ctx, script, "managed-logging-failure")
+					cmd.Stdout, cmd.Stderr = GinkgoWriter, GinkgoWriter
+					if err := cmd.Run(); err != nil {
+						GinkgoWriter.Printf("Could not collect MCO RBAC diagnostics: %v\n", err)
+					}
+				}
 			})
 
 			It("should install Loki Operator and the LokiStack CRD on the hub", SpecTimeout(5*time.Minute), func(ctx context.Context) {
