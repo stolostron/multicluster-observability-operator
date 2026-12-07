@@ -85,6 +85,10 @@ type BlockSummary struct {
 	NumChunks         uint64
 	StorageBytes      int64
 	MarkedForDeletion bool
+	// DeletionUnknown records that the deletion-mark probe failed, so the block's deletion
+	// state is unknown. Such blocks are re-probed on the next sync even when the
+	// deletion-candidate heuristics would skip them.
+	DeletionUnknown bool
 }
 
 // thanosBlockMeta embeds upstream Prometheus tsdb.BlockMeta and adds the Thanos-specific
@@ -325,7 +329,11 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 	var checkDeletionULIDs []string
 	for ulidStr := range discoveredULIDs {
 		if cached, ok := ins.blocks[ulidStr]; ok {
-			if !cached.MarkedForDeletion && isBlockDeletionCandidate(cached, nowMs, ins.retention, fullSweep) {
+			// Blocks with an unknown deletion state (failed probe) are always re-probed,
+			// otherwise a compacted/downsampled block would keep a stale active state until
+			// the next full sweep.
+			if !cached.MarkedForDeletion &&
+				(cached.DeletionUnknown || isBlockDeletionCandidate(cached, nowMs, ins.retention, fullSweep)) {
 				checkDeletionULIDs = append(checkDeletionULIDs, ulidStr)
 			}
 			continue
@@ -347,6 +355,7 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 	var fetchErrors int
 	var probeErrors int
 	var firstProbeErr error
+	failedProbes := make(map[string]struct{})
 	var probeMu sync.Mutex
 
 	sem := make(chan struct{}, ins.concurrency)
@@ -384,10 +393,12 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 				}
 
 				hasDeletion, err := ins.bkt.Exists(ctx, ulidStr+"/"+deletionMarkFilename)
+				deletionUnknown := false
 				if err != nil {
-					// Cache the block as active on a best-effort basis, but report the unknown
-					// deletion state so the sweep is not recorded as complete and the probe is
-					// retried on the next sync.
+					// Cache the block as active on a best-effort basis but flag the deletion
+					// state as unknown: incremental syncs only re-probe deletion candidates,
+					// so the flag is what schedules the retry on the next sync.
+					deletionUnknown = true
 					probeMu.Lock()
 					probeErrors++
 					if firstProbeErr == nil {
@@ -415,6 +426,7 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 					fetchMu.Unlock()
 					return
 				}
+				summary.DeletionUnknown = deletionUnknown
 				fetchMu.Lock()
 				fetched[ulidStr] = summary
 				fetchMu.Unlock()
@@ -428,8 +440,10 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 	}
 
 	// Check deletion marks for existing cached blocks that are not yet marked for deletion.
-	newlyMarked := make(map[string]bool)
-	var newlyMarkedMu sync.Mutex
+	// probeResults records the deletion state of every block whose probe succeeded so the
+	// cache can be reconciled with it.
+	probeResults := make(map[string]bool)
+	var probeResultsMu sync.Mutex
 
 	if len(checkDeletionULIDs) > 0 {
 	deletionLoop:
@@ -449,9 +463,11 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 					// The deletion state of the block stays unknown: it may already have a
 					// deletion-mark.json while we keep counting it as active. Track the
 					// failure so the sweep is not recorded as complete and the block is
-					// re-probed on the next sync instead of at the next full sweep.
+					// re-probed on the next sync instead of at the next full sweep. The cache
+					// keeps counting the block as active until a probe succeeds.
 					probeMu.Lock()
 					probeErrors++
+					failedProbes[ulidStr] = struct{}{}
 					if firstProbeErr == nil {
 						firstProbeErr = err
 					}
@@ -459,10 +475,10 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 					ins.logger.Debug("failed to probe deletion-mark.json", "ulid", ulidStr, "err", err)
 					return
 				}
+				probeResultsMu.Lock()
+				probeResults[ulidStr] = hasDeletion
+				probeResultsMu.Unlock()
 				if hasDeletion {
-					newlyMarkedMu.Lock()
-					newlyMarked[ulidStr] = true
-					newlyMarkedMu.Unlock()
 					ins.logger.Debug("detected existing block marked for deletion", "ulid", ulidStr)
 				}
 			}(u)
@@ -481,7 +497,7 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 	// Reconcile the in-memory ULID cache:
 	// 1. Evict ULIDs no longer present in the bucket.
 	// 2. Insert newly fetched ULIDs.
-	// 3. Mark existing blocks that now have deletion-mark.json.
+	// 3. Apply the results of the deletion-mark probes.
 	ins.mu.Lock()
 	for existingULID := range ins.blocks {
 		if _, exists := discoveredULIDs[existingULID]; !exists {
@@ -497,9 +513,19 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 	for fetchedULID := range fetched {
 		delete(ins.skippedBlocks, fetchedULID)
 	}
-	for u := range newlyMarked {
+	for u, hasDeletion := range probeResults {
 		if summary, ok := ins.blocks[u]; ok {
-			summary.MarkedForDeletion = true
+			summary.MarkedForDeletion = hasDeletion
+			// A successful probe resolves a previously unknown deletion state.
+			summary.DeletionUnknown = false
+			ins.blocks[u] = summary
+		}
+	}
+	for u := range failedProbes {
+		if summary, ok := ins.blocks[u]; ok {
+			// The deletion state stays unknown: flag the block so it is re-probed on the next
+			// sync even once it stops matching the deletion-candidate heuristics.
+			summary.DeletionUnknown = true
 			ins.blocks[u] = summary
 		}
 	}
@@ -526,7 +552,11 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 		ins.lastFullSweepSecs.Store(now.Unix())
 	}
 	if probeErrors > 0 {
-		ins.logger.Warn("failed to probe deletion-mark.json; retrying on next full sweep",
+		// Blocks whose probe failed keep an unknown deletion state, so they are re-probed on
+		// the next sync: failed cached blocks are flagged as unknown above, and when the failed
+		// probe happened during a full sweep the timestamp above is not advanced so the next
+		// sync repeats the sweep.
+		ins.logger.Warn("failed to probe deletion-mark.json; affected blocks are re-probed on the next sync",
 			"failed_probes", probeErrors,
 			"cached_probes", len(checkDeletionULIDs),
 			"err", firstProbeErr,

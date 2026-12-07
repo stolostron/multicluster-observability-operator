@@ -1174,6 +1174,201 @@ func TestSyncDeletionProbeErrorsKeepFullSweepPending(t *testing.T) {
 	}
 }
 
+// oldCompactedBlockMeta returns a level-3 block metadata that is far past the 72h
+// deletion-candidate window, so incremental syncs never probe it on their own.
+func oldCompactedBlockMeta(ulid string, now time.Time) string {
+	return fmt.Sprintf(`{
+		"ulid": "%s",
+		"minTime": %d,
+		"maxTime": %d,
+		"thanos": {
+			"resolution": 0,
+			"downsample": {"resolution": 0},
+			"labels": {"tenant_id": "t1"}
+		},
+		"compaction": {"level": 3, "sources": ["%s"]}
+	}`, ulid, now.Add(-200*time.Hour).UnixMilli(), now.Add(-150*time.Hour).UnixMilli(), ulid)
+}
+
+func resetExistsCalls(spy *spyBucketReader) {
+	spy.mu.Lock()
+	defer spy.mu.Unlock()
+	spy.existsCalls = make(map[string]int)
+}
+
+func existsCallCount(spy *spyBucketReader, key string) int {
+	spy.mu.Lock()
+	defer spy.mu.Unlock()
+	return spy.existsCalls[key]
+}
+
+func TestSyncRetriesFailedDeletionProbeForNewBlock(t *testing.T) {
+	spy := newSpyBucketReader()
+	now := time.Now()
+	ulid := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	deletionMark := ulid + "/" + deletionMarkFilename
+	spy.put(ulid+"/meta.json", oldCompactedBlockMeta(ulid, now))
+	spy.failExists(deletionMark, errors.New("transient object storage error"))
+
+	ins := NewInspector(spy, InspectorConfig{Retention: RetentionConfig{RawSeconds: 30 * 86400}})
+	if err := ins.Sync(context.Background()); err != nil {
+		t.Fatalf("initial Sync failed: %v", err)
+	}
+
+	ins.mu.RLock()
+	summary, cached := ins.blocks[ulid]
+	ins.mu.RUnlock()
+	if !cached {
+		t.Fatal("expected the block to be cached")
+	}
+	if !summary.DeletionUnknown {
+		t.Fatal("expected the failed probe to flag the block's deletion state as unknown")
+	}
+
+	// The bucket now has a deletion mark and the probe recovers. Force an incremental sync:
+	// the block is not a deletion candidate, so only DeletionUnknown triggers the re-probe.
+	spy.put(deletionMark, `{"deletion_time":"0"}`)
+	spy.failExists(deletionMark, nil)
+	ins.lastFullSweepSecs.Store(time.Now().Unix())
+	resetExistsCalls(spy)
+
+	if err := ins.Sync(context.Background()); err != nil {
+		t.Fatalf("incremental Sync failed: %v", err)
+	}
+
+	if got := existsCallCount(spy, deletionMark); got == 0 {
+		t.Error("expected the block with an unknown deletion state to be re-probed on an incremental sync")
+	}
+
+	ins.mu.RLock()
+	summary = ins.blocks[ulid]
+	ins.mu.RUnlock()
+	if !summary.MarkedForDeletion {
+		t.Error("expected the block to be marked for deletion once the probe recovered")
+	}
+	if summary.DeletionUnknown {
+		t.Error("expected a successful probe to clear the unknown deletion state")
+	}
+}
+
+// TestSyncCachedProbeFailureFlagsDeletionUnknown covers the cached-block probe path: a failed
+// probe must flag the block so it is re-probed after it stops matching the candidate heuristics.
+func TestSyncCachedProbeFailureFlagsDeletionUnknown(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	ulid := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	deletionMark := ulid + "/" + deletionMarkFilename
+
+	t.Run("candidate that ages out is still re-probed", func(t *testing.T) {
+		spy := newSpyBucketReader()
+		// Level 3 block with a maxTime under 72h old is probed on every incremental sync.
+		spy.put(ulid+"/meta.json", fmt.Sprintf(`{
+			"ulid": "%s",
+			"minTime": %d,
+			"maxTime": %d,
+			"thanos": {
+				"resolution": 0,
+				"downsample": {"resolution": 0},
+				"labels": {"tenant_id": "t1"}
+			},
+			"compaction": {"level": 3, "sources": ["%s"]}
+		}`, ulid, now.Add(-50*time.Hour).UnixMilli(), now.Add(-40*time.Hour).UnixMilli(), ulid))
+
+		ins := NewInspector(spy, InspectorConfig{Retention: RetentionConfig{RawSeconds: 30 * 86400}})
+		if err := ins.Sync(ctx); err != nil {
+			t.Fatalf("initial Sync failed: %v", err)
+		}
+
+		// Incremental sync whose probe fails.
+		ins.lastFullSweepSecs.Store(time.Now().Unix())
+		spy.failExists(deletionMark, errors.New("transient object storage error"))
+		resetExistsCalls(spy)
+
+		if err := ins.Sync(ctx); err != nil {
+			t.Fatalf("incremental Sync failed: %v", err)
+		}
+		if got := existsCallCount(spy, deletionMark); got == 0 {
+			t.Fatal("expected the recent block to be probed on an incremental sync")
+		}
+		ins.mu.RLock()
+		unknown := ins.blocks[ulid].DeletionUnknown
+		ins.mu.RUnlock()
+		if !unknown {
+			t.Fatal("expected a failed cached probe to flag the deletion state as unknown")
+		}
+
+		// Age the cached block past the 72h window: it is no longer a candidate, so only the
+		// unknown flag can schedule the retry.
+		ins.mu.Lock()
+		aged := ins.blocks[ulid]
+		aged.MinTime = now.Add(-250 * time.Hour).UnixMilli()
+		aged.MaxTime = now.Add(-200 * time.Hour).UnixMilli()
+		ins.blocks[ulid] = aged
+		ins.mu.Unlock()
+		spy.failExists(deletionMark, nil)
+		resetExistsCalls(spy)
+
+		if err := ins.Sync(ctx); err != nil {
+			t.Fatalf("Sync after recovery failed: %v", err)
+		}
+		if got := existsCallCount(spy, deletionMark); got == 0 {
+			t.Error("expected the block to be re-probed after aging out of the candidate window")
+		}
+		ins.mu.RLock()
+		summary := ins.blocks[ulid]
+		ins.mu.RUnlock()
+		if summary.DeletionUnknown {
+			t.Error("expected the recovered probe to clear the unknown deletion state")
+		}
+		if summary.MarkedForDeletion {
+			t.Error("expected the block to stay active when there is no deletion mark")
+		}
+	})
+
+	t.Run("recovery without a deletion mark stops the retries", func(t *testing.T) {
+		spy := newSpyBucketReader()
+		spy.put(ulid+"/meta.json", oldCompactedBlockMeta(ulid, now))
+		spy.failExists(deletionMark, errors.New("transient object storage error"))
+
+		ins := NewInspector(spy, InspectorConfig{Retention: RetentionConfig{RawSeconds: 30 * 86400}})
+		if err := ins.Sync(ctx); err != nil {
+			t.Fatalf("initial Sync failed: %v", err)
+		}
+		ins.mu.RLock()
+		unknown := ins.blocks[ulid].DeletionUnknown
+		ins.mu.RUnlock()
+		if !unknown {
+			t.Fatal("expected the failed probe to flag the deletion state as unknown")
+		}
+
+		// Probe recovers and finds no deletion mark.
+		spy.failExists(deletionMark, nil)
+		ins.lastFullSweepSecs.Store(time.Now().Unix())
+		resetExistsCalls(spy)
+		if err := ins.Sync(ctx); err != nil {
+			t.Fatalf("incremental Sync failed: %v", err)
+		}
+		ins.mu.RLock()
+		summary := ins.blocks[ulid]
+		ins.mu.RUnlock()
+		if summary.DeletionUnknown {
+			t.Error("expected the recovered probe to clear the unknown deletion state")
+		}
+		if summary.MarkedForDeletion {
+			t.Error("expected the block to stay active when there is no deletion mark")
+		}
+
+		// With the state resolved, a non-candidate block must not be probed again.
+		resetExistsCalls(spy)
+		if err := ins.Sync(ctx); err != nil {
+			t.Fatalf("steady-state Sync failed: %v", err)
+		}
+		if got := existsCallCount(spy, deletionMark); got != 0 {
+			t.Errorf("expected no further probes once the state is known, got %d", got)
+		}
+	})
+}
+
 func TestDisableDownsampling(t *testing.T) {
 	spy := newSpyBucketReader()
 	now := time.Now()
