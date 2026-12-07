@@ -254,6 +254,7 @@ data:
       - thanos_bucket_last_sync_timestamp_seconds
       - thanos_bucket_oldest_block_timestamp_seconds
       - thanos_bucket_projected_steady_state_bytes
+      - thanos_bucket_skipped_blocks
       - thanos_bucket_storage_bytes
       - thanos_bucket_sync_errors_total
       - thanos_bucket_syncs_total

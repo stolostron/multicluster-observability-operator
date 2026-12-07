@@ -32,6 +32,7 @@ type spyBucketReader struct {
 	iterErr     error
 	getCalls    map[string]int
 	existsCalls map[string]int
+	existsErr   map[string]error
 	iterCalls   []iterCallRecord
 }
 
@@ -40,6 +41,7 @@ func newSpyBucketReader() *spyBucketReader {
 		InMemBucket: objstore.NewInMemBucket(),
 		getCalls:    make(map[string]int),
 		existsCalls: make(map[string]int),
+		existsErr:   make(map[string]error),
 	}
 }
 
@@ -76,8 +78,30 @@ func (s *spyBucketReader) Get(ctx context.Context, name string) (io.ReadCloser, 
 func (s *spyBucketReader) Exists(ctx context.Context, name string) (bool, error) {
 	s.mu.Lock()
 	s.existsCalls[name]++
+	err := s.existsErr[name]
 	s.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
 	return s.InMemBucket.Exists(ctx, name)
+}
+
+// failExists makes Exists return err for the given object key.
+func (s *spyBucketReader) failExists(key string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err == nil {
+		delete(s.existsErr, key)
+		return
+	}
+	s.existsErr[key] = err
+}
+
+func (s *spyBucketReader) getCallCount(key string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.getCalls[key]
 }
 
 func TestParseDurationSeconds(t *testing.T) {
@@ -1006,6 +1030,147 @@ func TestCorruptMetaJSONSkippedCleanly(t *testing.T) {
 	}
 	if ok, reason := ins.Ready(); !ok {
 		t.Fatalf("expected Ready() = true, got false (%s)", reason)
+	}
+}
+
+func TestSkippedBlockMetadataRetriesWithBackoff(t *testing.T) {
+	spy := newSpyBucketReader()
+	validULID := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	corruptULID := "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+
+	metaFor := func(ulid string) string {
+		return fmt.Sprintf(`{
+			"ulid": "%s",
+			"minTime": 1000,
+			"maxTime": 2000,
+			"thanos": {
+				"resolution": 0,
+				"downsample": {"resolution": 0},
+				"labels": {"tenant_id": "t1"}
+			}
+		}`, ulid)
+	}
+	spy.put(validULID+"/meta.json", metaFor(validULID))
+	spy.put(corruptULID+"/meta.json", "{ malformed json ...")
+
+	ins := NewInspector(spy, InspectorConfig{SyncInterval: time.Minute})
+
+	if err := ins.Sync(context.Background()); err != nil {
+		t.Fatalf("first Sync failed: %v", err)
+	}
+	if got := ins.SkippedBlocks(); got != 1 {
+		t.Fatalf("SkippedBlocks = %d, want 1", got)
+	}
+
+	var buf bytes.Buffer
+	ins.WritePrometheusText(&buf, time.Now())
+	if !strings.Contains(buf.String(), "thanos_bucket_skipped_blocks 1") {
+		t.Errorf("expected thanos_bucket_skipped_blocks to report the incomplete inventory, got:\n%s", buf.String())
+	}
+
+	// The parked block must not be re-fetched while its backoff is running.
+	if err := ins.Sync(context.Background()); err != nil {
+		t.Fatalf("second Sync failed: %v", err)
+	}
+	if got := spy.getCallCount(corruptULID + "/meta.json"); got != 1 {
+		t.Errorf("expected corrupt block to be fetched once during backoff, got %d fetches", got)
+	}
+
+	// Once the backoff elapses and the metadata becomes readable the block is admitted
+	// and the skipped state is dropped.
+	ins.mu.Lock()
+	parked := ins.skippedBlocks[corruptULID]
+	parked.nextAttempt = time.Now().Add(-time.Second)
+	ins.skippedBlocks[corruptULID] = parked
+	ins.mu.Unlock()
+	spy.put(corruptULID+"/meta.json", metaFor(corruptULID))
+
+	if err := ins.Sync(context.Background()); err != nil {
+		t.Fatalf("third Sync failed: %v", err)
+	}
+	if got := ins.CachedBlocks(); got != 2 {
+		t.Errorf("CachedBlocks = %d, want 2", got)
+	}
+	if got := ins.SkippedBlocks(); got != 0 {
+		t.Errorf("SkippedBlocks = %d, want 0 once the metadata is readable", got)
+	}
+	if got := spy.getCallCount(corruptULID + "/meta.json"); got != 2 {
+		t.Errorf("expected corrupt block to be retried after the backoff, got %d fetches", got)
+	}
+}
+
+func TestSkippedBlockRetryBackoff(t *testing.T) {
+	base := time.Minute
+	for _, tc := range []struct {
+		attempts int
+		want     time.Duration
+	}{
+		{1, time.Minute},
+		{2, 2 * time.Minute},
+		{3, 4 * time.Minute},
+		{100, fullDeletionSweepInterval},
+	} {
+		if got := skippedBlockRetryBackoff(base, tc.attempts); got != tc.want {
+			t.Errorf("skippedBlockRetryBackoff(%s, %d) = %s, want %s", base, tc.attempts, got, tc.want)
+		}
+	}
+}
+
+func TestSyncDeletionProbeErrorsKeepFullSweepPending(t *testing.T) {
+	spy := newSpyBucketReader()
+	now := time.Now()
+	ulid := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	deletionMark := ulid + "/" + deletionMarkFilename
+
+	// Old, fully compacted block that incremental syncs never probe for deletion marks.
+	spy.put(ulid+"/meta.json", fmt.Sprintf(`{
+		"ulid": "%s",
+		"minTime": %d,
+		"maxTime": %d,
+		"thanos": {
+			"resolution": 0,
+			"downsample": {"resolution": 0},
+			"labels": {"tenant_id": "t1"}
+		},
+		"compaction": {"level": 3, "sources": ["%s"]}
+	}`, ulid, now.Add(-200*time.Hour).UnixMilli(), now.Add(-150*time.Hour).UnixMilli(), ulid))
+
+	ins := NewInspector(spy, InspectorConfig{Retention: RetentionConfig{RawSeconds: 30 * 86400}})
+	if err := ins.Sync(context.Background()); err != nil {
+		t.Fatalf("initial Sync failed: %v", err)
+	}
+	if ins.lastFullSweepSecs.Load() == 0 {
+		t.Fatal("expected the initial sync to record a completed full sweep")
+	}
+
+	// Force a full sweep while object storage rejects the deletion-mark probe. The block is
+	// marked for deletion in the bucket, but the inspector cannot see it yet.
+	backdated := time.Now().Add(-7 * time.Hour).Unix()
+	ins.lastFullSweepSecs.Store(backdated)
+	spy.put(deletionMark, `{"deletion_time":"0"}`)
+	spy.failExists(deletionMark, errors.New("transient object storage error"))
+
+	if err := ins.Sync(context.Background()); err != nil {
+		t.Fatalf("probe failures must not fail the whole sync, got: %v", err)
+	}
+	if got := ins.lastFullSweepSecs.Load(); got != backdated {
+		t.Errorf("failed probe recorded the sweep as complete: lastFullSweepSecs = %d, want %d", got, backdated)
+	}
+
+	// Once the probe recovers, the next full sweep must pick the deletion mark up.
+	spy.failExists(deletionMark, nil)
+	if err := ins.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync after probe recovery failed: %v", err)
+	}
+
+	ins.mu.RLock()
+	marked := ins.blocks[ulid].MarkedForDeletion
+	ins.mu.RUnlock()
+	if !marked {
+		t.Error("expected the block to be marked for deletion after the probe recovered")
+	}
+	if got := ins.lastFullSweepSecs.Load(); got <= backdated {
+		t.Errorf("expected the completed sweep to advance lastFullSweepSecs past %d, got %d", backdated, got)
 	}
 }
 

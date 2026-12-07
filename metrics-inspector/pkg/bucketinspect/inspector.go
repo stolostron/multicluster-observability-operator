@@ -113,6 +113,13 @@ type CorruptMetaError struct {
 	Err  error
 }
 
+// skippedBlockMeta tracks a block whose meta.json is missing or corrupt so its retries back
+// off instead of being re-fetched on every sync cycle.
+type skippedBlockMeta struct {
+	attempts    int
+	nextAttempt time.Time
+}
+
 func (e *CorruptMetaError) Error() string {
 	return fmt.Sprintf("invalid meta.json for block %s: %s", e.ULID, e.Err.Error())
 }
@@ -148,6 +155,10 @@ type Inspector struct {
 
 	mu     sync.RWMutex
 	blocks map[string]BlockSummary
+
+	// skippedBlocks holds the retry backoff state of blocks whose meta.json is missing or
+	// corrupt. Guarded by mu (written by Sync workers through parkSkippedBlock).
+	skippedBlocks map[string]skippedBlockMeta
 
 	syncsTotal            atomic.Uint64
 	syncErrorsTotal       atomic.Uint64
@@ -188,6 +199,7 @@ func NewInspector(bkt objstore.BucketReader, cfg InspectorConfig) *Inspector {
 		logger:             logger,
 		readyErr:           "waiting for initial object storage bucket sync",
 		blocks:             make(map[string]BlockSummary),
+		skippedBlocks:      make(map[string]skippedBlockMeta),
 	}
 	if bkt == nil {
 		ins.ready.Store(true)
@@ -312,11 +324,18 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 	var missingULIDs []string
 	var checkDeletionULIDs []string
 	for ulidStr := range discoveredULIDs {
-		if cached, ok := ins.blocks[ulidStr]; !ok {
-			missingULIDs = append(missingULIDs, ulidStr)
-		} else if !cached.MarkedForDeletion && isBlockDeletionCandidate(cached, nowMs, ins.retention, fullSweep) {
-			checkDeletionULIDs = append(checkDeletionULIDs, ulidStr)
+		if cached, ok := ins.blocks[ulidStr]; ok {
+			if !cached.MarkedForDeletion && isBlockDeletionCandidate(cached, nowMs, ins.retention, fullSweep) {
+				checkDeletionULIDs = append(checkDeletionULIDs, ulidStr)
+			}
+			continue
 		}
+		// Skip blocks whose meta.json was missing or corrupt on a previous sync until their
+		// backoff elapses, so one broken block cannot dominate the fetch loop.
+		if skipped, ok := ins.skippedBlocks[ulidStr]; ok && skipped.nextAttempt.After(start) {
+			continue
+		}
+		missingULIDs = append(missingULIDs, ulidStr)
 	}
 	ins.mu.RUnlock()
 	slices.Sort(missingULIDs)
@@ -326,6 +345,9 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 	var fetchMu sync.Mutex
 	var firstFetchErr error
 	var fetchErrors int
+	var probeErrors int
+	var firstProbeErr error
+	var probeMu sync.Mutex
 
 	sem := make(chan struct{}, ins.concurrency)
 	var wg sync.WaitGroup
@@ -348,7 +370,8 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 				if err != nil {
 					// If meta.json is not found (e.g. block upload incomplete or concurrently removed), skip.
 					if ins.bkt.IsObjNotFoundErr(err) {
-						ins.logger.Debug("block meta.json not found; skipping incomplete block", "ulid", ulidStr)
+						attempts := ins.parkSkippedBlock(ulidStr, start)
+						ins.logger.Debug("block meta.json not found; skipping incomplete block", "ulid", ulidStr, "attempts", attempts)
 						return
 					}
 					fetchMu.Lock()
@@ -362,6 +385,15 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 
 				hasDeletion, err := ins.bkt.Exists(ctx, ulidStr+"/"+deletionMarkFilename)
 				if err != nil {
+					// Cache the block as active on a best-effort basis, but report the unknown
+					// deletion state so the sweep is not recorded as complete and the probe is
+					// retried on the next sync.
+					probeMu.Lock()
+					probeErrors++
+					if firstProbeErr == nil {
+						firstProbeErr = err
+					}
+					probeMu.Unlock()
 					ins.logger.Debug("failed to check deletion-mark.json for new block", "ulid", ulidStr, "err", err)
 				}
 
@@ -369,7 +401,10 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 				if err != nil {
 					var corruptErr *CorruptMetaError
 					if errors.As(err, &corruptErr) {
-						ins.logger.Warn("corrupt block meta.json; skipping block", "ulid", ulidStr, "err", err)
+						// A corrupt block must not fail the whole sync: report the ULID, keep
+						// serving the healthy blocks, and retry this one with backoff.
+						attempts := ins.parkSkippedBlock(ulidStr, start)
+						ins.logger.Warn("corrupt block meta.json; skipping block", "ulid", ulidStr, "attempts", attempts, "err", err)
 						return
 					}
 					fetchMu.Lock()
@@ -410,7 +445,21 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 				defer func() { <-sem }()
 
 				hasDeletion, err := ins.bkt.Exists(ctx, ulidStr+"/"+deletionMarkFilename)
-				if err == nil && hasDeletion {
+				if err != nil {
+					// The deletion state of the block stays unknown: it may already have a
+					// deletion-mark.json while we keep counting it as active. Track the
+					// failure so the sweep is not recorded as complete and the block is
+					// re-probed on the next sync instead of at the next full sweep.
+					probeMu.Lock()
+					probeErrors++
+					if firstProbeErr == nil {
+						firstProbeErr = err
+					}
+					probeMu.Unlock()
+					ins.logger.Debug("failed to probe deletion-mark.json", "ulid", ulidStr, "err", err)
+					return
+				}
+				if hasDeletion {
 					newlyMarkedMu.Lock()
 					newlyMarked[ulidStr] = true
 					newlyMarkedMu.Unlock()
@@ -439,7 +488,15 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 			delete(ins.blocks, existingULID)
 		}
 	}
+	for skippedULID := range ins.skippedBlocks {
+		if _, exists := discoveredULIDs[skippedULID]; !exists {
+			delete(ins.skippedBlocks, skippedULID)
+		}
+	}
 	maps.Copy(ins.blocks, fetched)
+	for fetchedULID := range fetched {
+		delete(ins.skippedBlocks, fetchedULID)
+	}
 	for u := range newlyMarked {
 		if summary, ok := ins.blocks[u]; ok {
 			summary.MarkedForDeletion = true
@@ -447,6 +504,7 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 		}
 	}
 	cachedCount := len(ins.blocks)
+	skippedCount := len(ins.skippedBlocks)
 	ins.mu.Unlock()
 
 	duration := time.Since(start)
@@ -462,12 +520,22 @@ func (ins *Inspector) Sync(ctx context.Context) error {
 	ins.ready.Store(true)
 	now := time.Now()
 	ins.lastSyncTimestampSecs.Store(now.Unix())
-	if fullSweep {
+	if fullSweep && probeErrors == 0 {
+		// A failed probe leaves the block's deletion state unknown and only full sweeps
+		// re-probe every block, so keep the sweep pending until all probes succeed.
 		ins.lastFullSweepSecs.Store(now.Unix())
+	}
+	if probeErrors > 0 {
+		ins.logger.Warn("failed to probe deletion-mark.json; retrying on next full sweep",
+			"failed_probes", probeErrors,
+			"cached_probes", len(checkDeletionULIDs),
+			"err", firstProbeErr,
+		)
 	}
 	ins.logger.Info("completed thanos bucket inspection",
 		"cached_blocks", cachedCount,
 		"new_blocks_fetched", len(fetched),
+		"skipped_blocks", skippedCount,
 		"duration_ms", duration.Milliseconds(),
 	)
 	return nil
@@ -521,6 +589,46 @@ func (ins *Inspector) CachedBlocks() int {
 	ins.mu.RLock()
 	defer ins.mu.RUnlock()
 	return len(ins.blocks)
+}
+
+// SkippedBlocks returns the number of blocks discovered in the bucket whose meta.json could
+// not be read or parsed, meaning the cached inventory is incomplete.
+func (ins *Inspector) SkippedBlocks() int {
+	ins.mu.RLock()
+	defer ins.mu.RUnlock()
+	return len(ins.skippedBlocks)
+}
+
+// parkSkippedBlock records another failed metadata read for ulidStr and schedules the next
+// attempt with an exponential backoff capped at the full sweep interval. It returns the
+// number of consecutive failures recorded for the block.
+func (ins *Inspector) parkSkippedBlock(ulidStr string, now time.Time) int {
+	ins.mu.Lock()
+	defer ins.mu.Unlock()
+
+	skipped := ins.skippedBlocks[ulidStr]
+	skipped.attempts++
+	skipped.nextAttempt = now.Add(skippedBlockRetryBackoff(ins.interval, skipped.attempts))
+	ins.skippedBlocks[ulidStr] = skipped
+	return skipped.attempts
+}
+
+// skippedBlockRetryBackoff returns the delay before a block with missing or corrupt
+// meta.json is fetched again. It starts at the sync interval and doubles per failure,
+// capped at fullDeletionSweepInterval so a persistent problem still costs at most one
+// fetch attempt per sweep.
+func skippedBlockRetryBackoff(base time.Duration, attempts int) time.Duration {
+	if base <= 0 {
+		base = DefaultSyncInterval
+	}
+	delay := base
+	for i := 1; i < attempts; i++ {
+		if delay >= fullDeletionSweepInterval {
+			return fullDeletionSweepInterval
+		}
+		delay *= 2
+	}
+	return min(delay, fullDeletionSweepInterval)
 }
 
 // extractBlockULID extracts and validates a 26-character Crockford Base32 TSDB block ULID
@@ -784,6 +892,11 @@ var (
 		"Number of TSDB blocks currently held in the in-memory metadata cache.",
 		nil, nil,
 	)
+	descSkippedBlocks = prometheus.NewDesc(
+		"thanos_bucket_skipped_blocks",
+		"Number of TSDB blocks discovered in the bucket whose meta.json is missing or corrupt. A non-zero value means the cached inventory is incomplete.",
+		nil, nil,
+	)
 	descStorageBytes = prometheus.NewDesc(
 		"thanos_bucket_storage_bytes",
 		"Total bytes stored in the Thanos bucket by tenant, producer, resolution, age tier, and deletion mark status.",
@@ -827,6 +940,7 @@ func (ins *Inspector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- descLastSyncDurationSecs
 	ch <- descConfiguredRetentionSecs
 	ch <- descCachedBlocks
+	ch <- descSkippedBlocks
 	ch <- descStorageBytes
 	ch <- descBlocks
 	ch <- descOldestBlockTimestampSecs
@@ -886,9 +1000,11 @@ func (ins *Inspector) collectAt(ch chan<- prometheus.Metric, now time.Time) {
 
 	ins.mu.RLock()
 	blocks := slices.Collect(maps.Values(ins.blocks))
+	skippedCount := len(ins.skippedBlocks)
 	ins.mu.RUnlock()
 
 	ch <- prometheus.MustNewConstMetric(descCachedBlocks, prometheus.GaugeValue, float64(len(blocks)))
+	ch <- prometheus.MustNewConstMetric(descSkippedBlocks, prometheus.GaugeValue, float64(skippedCount))
 	if len(blocks) == 0 {
 		return
 	}

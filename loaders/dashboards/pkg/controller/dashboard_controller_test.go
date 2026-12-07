@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v2"
 	corev1 "k8s.io/api/core/v1"
@@ -729,6 +730,157 @@ func TestCreateCustomFolder_PermissionsRetry(t *testing.T) {
 	if mock.deleteFolderCalled["test"] != 1 {
 		t.Error("expected folder deletion on permission failure")
 	}
+}
+
+func TestPendingSyncTriggersResyncRepair(t *testing.T) {
+	ctx := t.Context()
+	c, mock := newTestController(t, "default")
+	mock.createErr = errors.New("grafana unavailable")
+
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "default", Labels: map[string]string{CustomDashboardLabelKey: "true"}},
+		Data:       map[string]string{"k": "{\"title\": \"Pending\"}"},
+	}
+
+	if err := c.updateDashboard(ctx, cm); err == nil {
+		t.Fatal("expected the failed sync to return an error")
+	}
+
+	c.mu.RLock()
+	pending := c.uidMap["default/pending"].pendingSync
+	c.mu.RUnlock()
+	if !pending {
+		t.Fatal("expected the ConfigMap to be flagged as pending after a failed sync")
+	}
+
+	// Informer resyncs must re-enqueue the unchanged ConfigMap, otherwise a dashboard that
+	// never reached Grafana stays missing until the ConfigMap changes or the pod restarts.
+	if !c.shouldEnqueue(cm, cm) {
+		t.Error("expected an unchanged resync to re-enqueue a ConfigMap with a pending sync")
+	}
+
+	// A successful retry must clear the flag so steady-state resyncs stay cheap.
+	mock.createErr = nil
+	if err := c.updateDashboard(ctx, cm); err != nil {
+		t.Fatalf("expected the retried sync to succeed, got %v", err)
+	}
+	c.mu.RLock()
+	pending = c.uidMap["default/pending"].pendingSync
+	c.mu.RUnlock()
+	if pending {
+		t.Error("expected the pending flag to be cleared after a successful retry")
+	}
+	if c.shouldEnqueue(cm, cm) {
+		t.Error("should not enqueue an unchanged resync once the ConfigMap is reconciled")
+	}
+}
+
+func TestPendingSyncAfterFolderFailure(t *testing.T) {
+	ctx := t.Context()
+	c, mock := newTestController(t, "default")
+	mock.folderErr = errors.New("grafana unavailable")
+
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "folder-dash",
+			Namespace:   "default",
+			Labels:      map[string]string{CustomDashboardLabelKey: "true"},
+			Annotations: map[string]string{CustomFolderKey: "My Folder"},
+		},
+		Data: map[string]string{"k": "{\"title\": \"Folder\"}"},
+	}
+	// The ConfigMap was tracked by an earlier successful sync, so markSyncPending must update
+	// the existing entry rather than being a no-op.
+	c.uidMap["default/folder-dash"] = trackedState{uids: []string{"old-uid"}}
+
+	if err := c.updateDashboard(ctx, cm); err == nil {
+		t.Fatal("expected the folder creation failure to be returned")
+	}
+
+	if !c.uidMap["default/folder-dash"].pendingSync {
+		t.Error("expected a ConfigMap whose folder creation failed to be flagged pending")
+	}
+}
+
+func TestPendingSyncAfterReconcileTimeout(t *testing.T) {
+	c, _ := newTestController(t, "default")
+
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "slow-dash", Namespace: "default", Labels: map[string]string{CustomDashboardLabelKey: "true"}},
+		Data:       map[string]string{"k": "{\"title\": \"Slow\"}"},
+	}
+	c.uidMap["default/slow-dash"] = trackedState{uids: []string{"uid1"}}
+
+	// Drain the reconcile slot so the sync can never start before the context expires.
+	<-c.reconcileMu
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+
+	if err := c.updateDashboard(ctx, cm); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected a deadline exceeded error, got %v", err)
+	}
+	if !c.uidMap["default/slow-dash"].pendingSync {
+		t.Error("expected a ConfigMap whose reconciliation timed out to be flagged pending")
+	}
+}
+
+func TestCleanupOrphanDashboards_PendingSyncHandling(t *testing.T) {
+	ctx := t.Context()
+	c, mock := newTestController(t, "default")
+
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "new-dash", Namespace: "default", Labels: map[string]string{CustomDashboardLabelKey: "true"}},
+		Data:       map[string]string{"dash.json": "{\"title\": \"New\", \"uid\": \"new-uid\"}"},
+	}
+	mock.dashboards = []grafanaDashboard{{UID: "new-uid"}}
+	indexer := newTestIndexer()
+	_ = indexer.Add(cm)
+
+	t.Run("untracked ConfigMap discovered by the sweep stays pending", func(t *testing.T) {
+		delete(c.uidMap, "default/new-dash")
+
+		if err := c.cleanupOrphanDashboards(ctx, indexer); err != nil {
+			t.Fatalf("cleanup failed: %v", err)
+		}
+
+		state, exists := c.uidMap["default/new-dash"]
+		if !exists {
+			t.Fatal("expected the sweep to track the ConfigMap")
+		}
+		if !state.pendingSync {
+			t.Error("expected the sweep to keep an unreconciled ConfigMap pending")
+		}
+		if !c.shouldEnqueue(cm, cm) {
+			t.Error("expected an unchanged resync to re-enqueue the pending ConfigMap")
+		}
+	})
+
+	t.Run("pending state survives a sweep when the desired UIDs match", func(t *testing.T) {
+		c.uidMap["default/new-dash"] = trackedState{uids: []string{"new-uid"}, pendingSync: true}
+
+		if err := c.cleanupOrphanDashboards(ctx, indexer); err != nil {
+			t.Fatalf("cleanup failed: %v", err)
+		}
+
+		if !c.uidMap["default/new-dash"].pendingSync {
+			t.Error("expected the sweep to preserve the pending flag")
+		}
+	})
+
+	t.Run("reconciled ConfigMap is not marked pending", func(t *testing.T) {
+		c.uidMap["default/new-dash"] = trackedState{uids: []string{"new-uid"}}
+
+		if err := c.cleanupOrphanDashboards(ctx, indexer); err != nil {
+			t.Fatalf("cleanup failed: %v", err)
+		}
+
+		if c.uidMap["default/new-dash"].pendingSync {
+			t.Error("expected a reconciled ConfigMap to stay out of the repair loop")
+		}
+		if c.shouldEnqueue(cm, cm) {
+			t.Error("should not enqueue unchanged resyncs for a reconciled ConfigMap")
+		}
+	})
 }
 
 func TestUpdateDashboard_GrafanaErrors(t *testing.T) {

@@ -1344,6 +1344,69 @@ data:
           ],
           "title": "Bucket Inspector Sync Duration",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "000000001"
+          },
+          "description": "TSDB blocks discovered in the bucket whose meta.json is missing or corrupt. A non-zero value means the cached inventory is incomplete: the storage, block and capacity panels can under-report until these blocks become readable. Skipped blocks are retried with exponential backoff.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  }
+                ]
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 34
+          },
+          "id": 14,
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "auto"
+          },
+          "pluginVersion": "11.6.1",
+          "targets": [
+            {
+              "editorMode": "code",
+              "expr": "sum(max without (pod, instance) (thanos_bucket_skipped_blocks)) or vector(0)",
+              "legendFormat": "Skipped Blocks",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Blocks With Unreadable Metadata",
+          "type": "stat"
         }
       ],
       "preload": false,

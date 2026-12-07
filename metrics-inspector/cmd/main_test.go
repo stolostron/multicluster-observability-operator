@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -34,6 +35,7 @@ import (
 	"github.com/stolostron/multicluster-observability-operator/metrics-inspector/pkg/estimator"
 	"github.com/stolostron/multicluster-observability-operator/metrics-inspector/pkg/protoparser"
 	"github.com/stolostron/multicluster-observability-operator/metrics-inspector/pkg/remotewrite"
+	"github.com/thanos-io/objstore"
 )
 
 func TestServerMuxEndToEnd(t *testing.T) {
@@ -398,6 +400,103 @@ streams:
 	_ = hRespShutdown.Body.Close()
 	if hRespShutdown.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK from /healthz during shutdown, got %d", hRespShutdown.StatusCode)
+	}
+}
+
+// stalledBucketReader blocks every listing until the context is canceled, simulating a bucket
+// scan that takes longer than the startup budget.
+type stalledBucketReader struct {
+	objstore.BucketReader
+
+	started   chan struct{}
+	startOnce sync.Once
+}
+
+func newStalledBucketReader() *stalledBucketReader {
+	return &stalledBucketReader{started: make(chan struct{})}
+}
+
+func (s *stalledBucketReader) Iter(ctx context.Context, _ string, _ func(string) error, _ ...objstore.IterOption) error {
+	s.startOnce.Do(func() { close(s.started) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestReadyzDecoupledFromSlowBucketScan guards the decoupling of /readyz from the bucket
+// inventory: a slow initial scan must not keep the pod out of the Service, otherwise mirrored
+// writes cannot reach it while the scan is still running.
+func TestReadyzDecoupledFromSlowBucketScan(t *testing.T) {
+	cfg, err := estimator.ParseConfig([]byte(`
+streams:
+  - interval: 15m
+    group_by: [cluster]
+    hll_precision: 14
+    calculate_churn: true
+`))
+	if err != nil {
+		t.Fatalf("ParseConfig failed: %v", err)
+	}
+	eng, err := estimator.NewEngine(cfg)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Stop()
+
+	pusher := remotewrite.NewPusher(remotewrite.PusherConfig{}, eng)
+	bkt := newStalledBucketReader()
+	inspector := bucketinspect.NewInspector(bkt, bucketinspect.InspectorConfig{InitRetryInterval: time.Hour})
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	runDone := make(chan struct{})
+	defer func() {
+		// Stop the inspector and wait for it to exit so the goroutine cannot outlive the test.
+		cancelRun()
+		<-runDone
+	}()
+	go func() {
+		defer close(runDone)
+		inspector.Run(runCtx)
+	}()
+
+	select {
+	case <-bkt.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial bucket scan did not start")
+	}
+
+	if ok, reason := inspector.Ready(); ok {
+		t.Fatalf("expected the inspector to be unready while the initial scan runs, got ready (%s)", reason)
+	}
+
+	mux := newServerMux(eng, pusher, inspector, &serverMetrics{}, remotewrite.DefaultTenantHeader, protoparser.DefaultMaxWriteRequestSize, false, slog.Default())
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /readyz while the initial bucket scan is blocked, got %d", resp.StatusCode)
+	}
+
+	// Bucket metrics must remain exposed while the inventory is still being built.
+	metricsResp, err := http.Get(srv.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics failed: %v", err)
+	}
+	defer func() { _ = metricsResp.Body.Close() }()
+	body, err := io.ReadAll(metricsResp.Body)
+	if err != nil {
+		t.Fatalf("read /metrics body: %v", err)
+	}
+	if !strings.Contains(string(body), "thanos_bucket_syncs_total") {
+		t.Error("expected bucket metrics to be served while the initial scan is blocked")
+	}
+
+	if ok, reason := inspector.Ready(); ok {
+		t.Errorf("expected the inspector to stay unready until the scan completes, got ready (%s)", reason)
 	}
 }
 
