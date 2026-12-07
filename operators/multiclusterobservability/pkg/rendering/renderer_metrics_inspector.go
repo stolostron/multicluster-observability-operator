@@ -32,7 +32,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/kustomize/api/resource"
 )
@@ -478,7 +477,7 @@ func (r *MCORenderer) resolveMetricsInspectorObjectStorage(
 							ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
 								Path:              "token",
 								Audience:          "openshift",
-								ExpirationSeconds: ptr.To(int64(3600)),
+								ExpirationSeconds: new(int64(3600)),
 							},
 						},
 					},
