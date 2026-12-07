@@ -450,11 +450,11 @@ the ACM build and MCO change you are testing):
 ```dotenv
 QUAY_USER=rh-ee-yourname
 INSTALLER_DEV_TOOLS_DIR=/absolute/path/to/installer-dev-tools/scripts/custom-catalog
-TARGET_CSV_VERSION=5.0.1-managedlogstore
+TARGET_CSV_VERSION=5.0.1-managedlogstore-1
 FROM_CSV_VERSION=advanced-cluster-management.v5.0.0
 BASE_ACM=release-5.0
 BASE_CATALOG_TAG=latest-5.0
-ACM_IMG_TAG=managed-logstore-test-5.0-amd64
+ACM_IMG_TAG=managed-logstore-rbac-5.0.1-amd64
 COMPONENT_BRANCH=multicluster-observability-operator:main
 ```
 
@@ -486,8 +486,8 @@ target CSV in `cicd-scripts/upgrade-acm.sh` to match the image and CSV produced 
 build. For example:
 
 ```bash
-ACM_IMG='quay.io/rh-ee-dbuchana/acm-dev-catalog:managed-logstore-test-5.0-amd64'
-TARGET_CSV='advanced-cluster-management.v5.0.1-managedlogstore'
+ACM_IMG='quay.io/rh-ee-dbuchana/acm-dev-catalog:managed-logstore-rbac-5.0.1-amd64'
+TARGET_CSV='advanced-cluster-management.v5.0.1-managedlogstore-1'
 ```
 
 Before choosing the target CSV, check which ACM CSV is installed on the cluster. The
