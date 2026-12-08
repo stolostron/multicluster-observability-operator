@@ -39,12 +39,24 @@ case "$*" in
   "get clusterrole role-from-binding -o yaml")
     echo 'kind: ClusterRole'
     ;;
-  "-n open-cluster-management get pods -l name=multiclusterhub-operator "*)
+  "-n open-cluster-management get pods -l name=multiclusterhub-operator -o name")
+    printf '%s\n' pod/mch-first pod/mch-second
+    ;;
+  "-n open-cluster-management get pods -l name=multiclusterhub-operator -o custom-columns="*)
     echo 'test-mch-image@sha256:test-digest'
     ;;
-  "-n open-cluster-management logs deployment/multiclusterhub-operator "*)
-    echo 'Skipping update of resource not managed by this operator'
-    echo 'unrelated log line'
+  "-n open-cluster-management get lease multicloudhub-operator-lock -o custom-columns="*)
+    echo 'mch-second_lease-owner'
+    ;;
+  "-n open-cluster-management logs pod/mch-first --all-containers=true --prefix=true --timestamps=true --tail=-1")
+    if [ "$MCO_TEST_BINDING_MISSING" = true ]; then
+      echo 'first replica log unavailable' >&2
+      exit 1
+    fi
+    echo '[pod/mch-first/mch] 2026-12-08T12:00:00Z first replica log'
+    ;;
+  "-n open-cluster-management logs pod/mch-second --all-containers=true --prefix=true --timestamps=true --tail=-1")
+    echo '[pod/mch-second/mch] 2026-12-08T12:00:00Z reconciling resources'
     ;;
   *) echo "Unexpected oc arguments: $*" >&2; exit 2 ;;
 esac
@@ -68,13 +80,25 @@ esac
 			require.NoError(t, err, "%s", output)
 			artifact, err := os.ReadFile(filepath.Join(artifactDir, "mco-rbac-"+tc.phase+".log"))
 			require.NoError(t, err)
-			assert.Equal(t, output, artifact)
+			assert.Contains(t, string(output), string(artifact))
 			assert.Contains(t, string(artifact), "operatorgroups.operators.coreos.com in kubernetes-operators?\nno")
 			assert.Contains(t, string(artifact), "subscriptions.operators.coreos.com in kubernetes-operators?\nyes")
 			assert.Contains(t, string(artifact), tc.wantRBAC)
 			assert.Contains(t, string(artifact), "test-mch-image@sha256:test-digest")
-			assert.Contains(t, string(artifact), "Skipping update of resource not managed by this operator")
-			assert.NotContains(t, string(artifact), "unrelated log line")
+			assert.Contains(t, string(artifact), "mch-second_lease-owner")
+
+			mchPath := filepath.Join(artifactDir, "mch-"+tc.phase+".log")
+			mchLogs, err := os.ReadFile(mchPath)
+			require.NoError(t, err)
+			assert.Contains(t, string(output), mchPath)
+			assert.NotContains(t, string(output), "reconciling resources")
+			assert.Contains(t, string(mchLogs), "[pod/mch-second/mch] 2026-12-08T12:00:00Z reconciling resources")
+			if tc.bindingMissing == "true" {
+				assert.Contains(t, string(mchLogs), "first replica log unavailable")
+				assert.Contains(t, string(mchLogs), "Could not collect all logs for pod/mch-first")
+			} else {
+				assert.Contains(t, string(mchLogs), "[pod/mch-first/mch] 2026-12-08T12:00:00Z first replica log")
+			}
 		})
 	}
 }
