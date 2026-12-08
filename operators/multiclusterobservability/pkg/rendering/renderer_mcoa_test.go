@@ -7,6 +7,7 @@ package rendering
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	routev1 "github.com/openshift/api/route/v1"
@@ -128,6 +129,8 @@ func TestRenderMCOADeployment(t *testing.T) {
 	assert.Contains(t, kubeRbacProxyContainer.Args, "--tls-private-key-file=/etc/tls/private/tls.key")
 	assert.Contains(t, kubeRbacProxyContainer.Args, "--logtostderr=true")
 	assert.Contains(t, kubeRbacProxyContainer.Args, "--allow-paths=/metrics")
+	assertHasTLSArgs(t, kubeRbacProxyContainer.Args, "kube-rbac-proxy")
+	assertHasTLSCurvePreferences(t, kubeRbacProxyContainer.Args, "kube-rbac-proxy")
 	assert.Contains(t, kubeRbacProxyContainer.Ports, corev1.ContainerPort{
 		Name:          "https-metrics",
 		ContainerPort: 8444,
@@ -406,6 +409,21 @@ func TestRenderAddonDeploymentConfig_AlertsEnabled(t *testing.T) {
 
 	assert.Contains(t, got.Spec.CustomizedVariables, addonv1beta1.CustomizedVariable{Name: namePlatformMetricsAlerts, Value: "enabled"})
 	assert.Contains(t, got.Spec.CustomizedVariables, addonv1beta1.CustomizedVariable{Name: nameUserWorkloadMetricsAlerts, Value: "enabled"})
+}
+
+// assertHasTLSCurvePreferences verifies the numeric curve-preferences flag is set to a
+// non-empty value, which is what kube-rbac-proxy expects.
+func assertHasTLSCurvePreferences(t *testing.T, args []string, containerName string) {
+	t.Helper()
+
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "--tls-curve-preferences=") {
+			assert.NotEqual(t, "--tls-curve-preferences=", arg,
+				"%s: --tls-curve-preferences must have a value", containerName)
+			return
+		}
+	}
+	assert.Failf(t, "missing --tls-curve-preferences arg", "%s: missing --tls-curve-preferences arg", containerName)
 }
 
 func TestMCOAEnabled(t *testing.T) {
