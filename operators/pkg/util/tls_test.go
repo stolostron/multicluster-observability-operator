@@ -401,6 +401,7 @@ func TestGetTLSSecurityConfiguration(t *testing.T) {
 		adherence     configv1.TLSAdherencePolicy
 		wantVersion   string
 		wantCiphers   bool
+		wantCurves    string
 	}{
 		{
 			name: "strict + intermediate returns TLS 1.2 and ciphers",
@@ -410,6 +411,7 @@ func TestGetTLSSecurityConfiguration(t *testing.T) {
 			adherence:   strict,
 			wantVersion: string(configv1.VersionTLS12),
 			wantCiphers: true,
+			wantCurves:  "4588,29,23,24",
 		},
 		{
 			name: "strict + modern returns TLS 1.3 with empty ciphers",
@@ -419,6 +421,7 @@ func TestGetTLSSecurityConfiguration(t *testing.T) {
 			adherence:   strict,
 			wantVersion: string(configv1.VersionTLS13),
 			wantCiphers: false,
+			wantCurves:  "4588,29,23,24",
 		},
 		{
 			name: "NoOpinion adherence defaults to intermediate",
@@ -428,6 +431,28 @@ func TestGetTLSSecurityConfiguration(t *testing.T) {
 			adherence:   configv1.TLSAdherencePolicyNoOpinion,
 			wantVersion: string(configv1.VersionTLS12),
 			wantCiphers: true,
+			wantCurves:  "4588,29,23,24",
+		},
+		{
+			name: "custom profile with groups returns numeric curve preferences",
+			tlsSecProfile: &configv1.TLSSecurityProfile{
+				Type: configv1.TLSProfileCustomType,
+				Custom: &configv1.CustomTLSProfile{
+					TLSProfileSpec: configv1.TLSProfileSpec{
+						MinTLSVersion: configv1.VersionTLS12,
+						Ciphers:       []string{"ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-AES256-GCM-SHA384"},
+						Groups: []configv1.TLSGroup{
+							configv1.TLSGroupX25519,
+							configv1.TLSGroupSecP384r1,
+							"not-a-group",
+						},
+					},
+				},
+			},
+			adherence:   strict,
+			wantVersion: string(configv1.VersionTLS12),
+			wantCiphers: true,
+			wantCurves:  "29,24",
 		},
 	}
 	for _, tt := range tests {
@@ -435,7 +460,7 @@ func TestGetTLSSecurityConfiguration(t *testing.T) {
 			defer ResetTLSState()
 			setFakeClient(newAPIServerWithProfile(tt.tlsSecProfile, tt.adherence))
 
-			minVersion, cipherSuites, err := GetTLSSecurityConfiguration(context.Background())
+			minVersion, cipherSuites, curvePreferences, err := GetTLSSecurityConfiguration(context.Background())
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.wantVersion, minVersion)
@@ -446,6 +471,8 @@ func TestGetTLSSecurityConfiguration(t *testing.T) {
 			} else {
 				assert.Empty(t, cipherSuites, "TLS 1.3 cipher suites should be omitted")
 			}
+
+			assert.Equal(t, tt.wantCurves, curvePreferences, "curve preferences should match the profile groups")
 		})
 	}
 }

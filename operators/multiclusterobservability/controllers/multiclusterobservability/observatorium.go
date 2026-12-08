@@ -113,16 +113,17 @@ func GenerateObservatoriumCR(
 		return &ctrl.Result{}, fmt.Errorf("failed to get the tls secret mount path: %w", err)
 	}
 
-	tlsMinVersion, tlsCipherSuites, err := util.GetTLSSecurityConfiguration(ctx)
+	tlsMinVersion, tlsCipherSuites, tlsCurvePreferences, err := util.GetTLSSecurityConfiguration(ctx)
 	if err != nil {
 		return &ctrl.Result{}, fmt.Errorf("failed to get the tls cipher suites: %w", err)
 	}
-	// TODO(ACM-49950): apply TLS group preferences (TLSSecurityProfile.Groups) to observatorium-api
-	// once the observatorium-operator TLSProfileSpec and the observatorium-api binary support a
-	// curve/group option. util.SetTLSSecurityConfiguration / util.SetTLSGroups produce the values.
+	// The curve preferences flow to both spec.api.tls and spec.thanos.tlsProfile,
+	// rendered as --tls.curve-preferences by the observatorium-operator and as
+	// tlsCurves by kube-thanos.
 	tlsProfileSpec := obsv1alpha1.TLSProfileSpec{
-		CipherSuites: tlsCipherSuites,
-		MinVersion:   tlsMinVersion,
+		CipherSuites:     tlsCipherSuites,
+		MinVersion:       tlsMinVersion,
+		CurvePreferences: tlsCurvePreferences,
 	}
 
 	storageClassSelected, err := getStorageClass(ctx, mco, cl)

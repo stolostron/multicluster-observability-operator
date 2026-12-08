@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	configv1 "github.com/openshift/api/config/v1"
+	libgocrypto "github.com/openshift/library-go/pkg/crypto"
 	k8sapiflag "k8s.io/component-base/cli/flag"
 	"k8s.io/klog/v2"
 )
@@ -39,34 +41,22 @@ type TLSOptions struct {
 	NamedGroups []string
 }
 
-// tlsGroupToCurveID maps TLS named-group names (IANA "TLS Supported Groups" registry names,
-// matching the OpenShift TLSSecurityProfile groups field) to crypto/tls CurveIDs. Names with no
-// corresponding crypto/tls constant in the current Go runtime are treated as unsupported.
-//
-// TODO: once this repo moves to k8s >= 0.36 / the newer library-go, consider the shared
-// library-go helper crypto.TLSGroupsToCurveIDs instead of this local map (see STOR-3177). It is
-// kept local for now because that helper only exists in library-go revisions requiring k8s >= 0.36,
-// which ACM-49950 avoids, and to keep this proxy binary free of the openshift/library-go dependency.
-var tlsGroupToCurveID = map[string]tls.CurveID{
-	"X25519":             tls.X25519,
-	"secp256r1":          tls.CurveP256,
-	"secp384r1":          tls.CurveP384,
-	"secp521r1":          tls.CurveP521,
-	"X25519MLKEM768":     tls.X25519MLKEM768,
-	"SecP256r1MLKEM768":  tls.SecP256r1MLKEM768,
-	"SecP384r1MLKEM1024": tls.SecP384r1MLKEM1024,
-}
-
-// tlsCurvePreferences converts TLS named-group names to crypto/tls CurveIDs, logging and
-// skipping any the runtime does not recognize so an unknown group never breaks the server.
+// tlsCurvePreferences converts TLS named-group names to crypto/tls CurveIDs using the shared
+// library-go mapping, logging and skipping any the runtime does not recognize so an unknown group
+// never breaks the server.
 func tlsCurvePreferences(groups []string) []tls.CurveID {
-	curves := make([]tls.CurveID, 0, len(groups))
-	for _, g := range groups {
-		if id, ok := tlsGroupToCurveID[g]; ok {
-			curves = append(curves, id)
-		} else {
-			klog.Warningf("ignoring unsupported TLS group %q", g)
-		}
+	apiGroups := make([]configv1.TLSGroup, len(groups))
+	for i, g := range groups {
+		apiGroups[i] = configv1.TLSGroup(g)
+	}
+
+	curves, unrecognized := libgocrypto.TLSGroupsToCurveIDs(apiGroups)
+	for _, g := range unrecognized {
+		klog.Warningf("ignoring unsupported TLS group %q", g)
+	}
+	if curves == nil {
+		// Preserve the prior contract of returning an empty, non-nil slice.
+		curves = []tls.CurveID{}
 	}
 	return curves
 }
