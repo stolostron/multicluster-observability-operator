@@ -51,7 +51,3 @@ type ObservabilityAddonList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []ObservabilityAddon `json:"items"`
 }
-
-func init() {
-	SchemeBuilder.Register(&ObservabilityAddon{}, &ObservabilityAddonList{})
-}

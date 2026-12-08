@@ -527,7 +527,7 @@ func (d *Deployer) applyAddOnDeploymentConfig(
 		if (mf.Manager == config.MCOOperatorManagerName || mf.Manager == d.fieldOwner) && mf.Operation == metav1.ManagedFieldsOperationUpdate {
 			if mf.FieldsV1 != nil {
 				var fields map[string]any
-				if err := json.Unmarshal(mf.FieldsV1.Raw, &fields); err == nil {
+				if err := json.Unmarshal(mf.FieldsV1.GetRawBytes(), &fields); err == nil {
 					if spec, ok := fields["f:spec"].(map[string]any); ok {
 						if _, ok := spec["f:customizedVariables"]; ok {
 							hasLegacyOwnership = true

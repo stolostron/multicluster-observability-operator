@@ -37,6 +37,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -51,7 +52,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
-	ctrlruntimescheme "sigs.k8s.io/controller-runtime/pkg/scheme"
 	ctrlwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
 	migrationv1alpha1 "sigs.k8s.io/kube-storage-version-migrator/pkg/apis/migration/v1alpha1"
 )
@@ -347,14 +347,17 @@ func main() {
 	}
 
 	// Setup Scheme for observatorium resources
-	schemeBuilder := &ctrlruntimescheme.Builder{
-		GroupVersion: schema.GroupVersion{
-			Group:   "core.observatorium.io",
-			Version: "v1alpha1",
-		},
+	observatoriumGroupVersion := schema.GroupVersion{
+		Group:   "core.observatorium.io",
+		Version: "v1alpha1",
 	}
-	schemeBuilder.Register(&observatoriumAPIs.Observatorium{}, &observatoriumAPIs.ObservatoriumList{})
-	if err := schemeBuilder.AddToScheme(mgr.GetScheme()); err != nil {
+	observatoriumSchemeBuilder := runtime.NewSchemeBuilder(func(scheme *runtime.Scheme) error {
+		scheme.AddKnownTypes(observatoriumGroupVersion,
+			&observatoriumAPIs.Observatorium{}, &observatoriumAPIs.ObservatoriumList{})
+		metav1.AddToGroupVersion(scheme, observatoriumGroupVersion)
+		return nil
+	})
+	if err := observatoriumSchemeBuilder.AddToScheme(mgr.GetScheme()); err != nil {
 		setupLog.Error(err, "")
 		os.Exit(1)
 	}
