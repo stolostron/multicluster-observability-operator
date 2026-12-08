@@ -19,6 +19,7 @@ loki_namespace=kubernetes-operators
 mco_sa="system:serviceaccount:$hub_namespace:multicluster-observability-operator"
 binding="$hub_namespace:multicluster-observability-operator:multicluster-observability-operator"
 oc_cmd=(oc --request-timeout=8s)
+mch_selector=name=multiclusterhub-operator
 
 log_rbac() {
   local resource role
@@ -37,16 +38,39 @@ log_rbac() {
   fi
 
   echo "MCH pod images"
-  "${oc_cmd[@]}" -n "$hub_namespace" get pods -l name=multiclusterhub-operator \
+  "${oc_cmd[@]}" -n "$hub_namespace" get pods -l "$mch_selector" \
     -o 'custom-columns=POD:.metadata.name,IMAGE:.status.containerStatuses[*].image,IMAGEID:.status.containerStatuses[*].imageID' || true
 
-  echo "Recent MCH log entries related to MCO and RBAC"
-  "${oc_cmd[@]}" -n "$hub_namespace" logs deployment/multiclusterhub-operator --since=30m --tail=500 |
-    grep -Ei 'multicluster-observability-operator|skipping update of resource|partial installer labels|failed to (create|update) resource|forbidden' || true
+  echo "MCH leader election lease"
+  "${oc_cmd[@]}" -n "$hub_namespace" get lease multicloudhub-operator-lock \
+    -o 'custom-columns=HOLDER:.spec.holderIdentity,RENEWED:.spec.renewTime' || true
+}
+
+log_mch() {
+  local pods pod
+  if ! pods=$("${oc_cmd[@]}" -n "$hub_namespace" get pods -l "$mch_selector" -o name); then
+    return
+  fi
+  if [[ -z $pods ]]; then
+    echo "No MCH pods found in $hub_namespace"
+    return
+  fi
+
+  # Collect each replica separately so an unavailable pod does not hide the other logs.
+  while IFS= read -r pod; do
+    printf '\nMCH logs for %s\n' "$pod"
+    "${oc_cmd[@]}" -n "$hub_namespace" logs "$pod" \
+      --all-containers=true --prefix=true --timestamps=true --tail=-1 ||
+      printf 'Could not collect all logs for %s\n' "$pod" >&2
+  done <<<"$pods"
 }
 
 if [[ -n ${ARTIFACT_DIR:-} ]] && mkdir -p "$ARTIFACT_DIR"; then
   log_rbac 2>&1 | tee "$ARTIFACT_DIR/mco-rbac-$phase.log"
+  mch_log="$ARTIFACT_DIR/mch-$phase.log"
+  log_mch >"$mch_log" 2>&1
+  printf 'MCH replica logs saved to %s\n' "$mch_log"
 else
   log_rbac
+  log_mch
 fi
