@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"strings"
@@ -54,6 +55,12 @@ const (
 type trackedState struct {
 	uids   []string
 	folder string
+
+	// pendingSync records that the last reconciliation of this ConfigMap returned an error,
+	// so the dashboards may be missing from Grafana. While set, periodic informer resyncs
+	// re-enqueue the ConfigMap even when it did not change, which is the only repair path
+	// once the workqueue has exhausted its retries.
+	pendingSync bool
 }
 
 // GrafanaDashboardController manages the lifecycle of Grafana dashboards
@@ -63,6 +70,10 @@ type GrafanaDashboardController struct {
 	maxDashboardRetry int
 	watchedNS         string
 	indexer           cache.Indexer
+
+	// mu protects uidMap from concurrent access between worker threads,
+	// periodic sweeps, and informer event callbacks (shouldEnqueue).
+	mu sync.RWMutex
 
 	// uidMap tracks which Grafana UIDs and folders are associated with a given ConfigMap (key).
 	// This allows for immediate deletion of dashboards and empty folders when a ConfigMap is removed or moved.
@@ -253,7 +264,9 @@ func (c *GrafanaDashboardController) deleteTrackedUIDs(ctx context.Context, key 
 	}
 	defer c.unlockReconcile()
 
+	c.mu.RLock()
 	state, exists := c.uidMap[key]
+	c.mu.RUnlock()
 	if !exists {
 		return nil
 	}
@@ -269,17 +282,23 @@ func (c *GrafanaDashboardController) deleteTrackedUIDs(ctx context.Context, key 
 		}
 	}
 
+	c.mu.Lock()
 	if len(failedUIDs) > 0 {
 		// Update the map to only track what's left
 		c.uidMap[key] = trackedState{
-			uids:   failedUIDs,
-			folder: state.folder,
+			uids:        failedUIDs,
+			folder:      state.folder,
+			pendingSync: state.pendingSync,
 		}
+	} else {
+		// All deleted successfully
+		delete(c.uidMap, key)
+	}
+	c.mu.Unlock()
+
+	if len(failedUIDs) > 0 {
 		return errors.Join(errs...)
 	}
-
-	// All deleted successfully
-	delete(c.uidMap, key)
 
 	if state.folder != "" {
 		return c.cleanupFolderIfEmpty(ctx, state.folder)
@@ -339,6 +358,38 @@ func (c *GrafanaDashboardController) shouldEnqueue(oldCm, newCm *corev1.ConfigMa
 	if newCm == nil {
 		return false
 	}
+
+	// Ignore periodic informer cache resync events when the ConfigMap has not changed, unless
+	// the ConfigMap still needs a reconciliation push: either it is a desired dashboard that
+	// was never tracked (e.g. its first sync failed before it could be recorded), or its last
+	// tracked sync failed. Both must be re-enqueued, because the workqueue forgets a key once
+	// its retries are exhausted and nothing else recreates dashboards in Grafana.
+	if oldCm != nil && (oldCm == newCm || (oldCm.ResourceVersion != "" && oldCm.ResourceVersion == newCm.ResourceVersion)) {
+		if isDesiredDashboardConfigmap(newCm) {
+			key, err := cache.MetaNamespaceKeyFunc(newCm)
+			if err == nil {
+				c.mu.RLock()
+				state, tracked := c.uidMap[key]
+				c.mu.RUnlock()
+				if !tracked || state.pendingSync {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// If both states represent desired dashboards, check if any dashboard-relevant configuration changed.
+	// Avoid unnecessary Grafana API updates and version increments if data, target folder, and home dashboard settings are identical.
+	if oldCm != nil && isDesiredDashboardConfigmap(oldCm) && isDesiredDashboardConfigmap(newCm) {
+		if maps.Equal(oldCm.Data, newCm.Data) &&
+			getDashboardCustomFolderTitle(oldCm) == getDashboardCustomFolderTitle(newCm) &&
+			oldCm.Annotations[SetHomeDashboardKey] == newCm.Annotations[SetHomeDashboardKey] &&
+			oldCm.Labels[HomeDashboardUIDKey] == newCm.Labels[HomeDashboardUIDKey] {
+			return false
+		}
+	}
+
 	// Enqueue if the new state is a desired dashboard
 	if isDesiredDashboardConfigmap(newCm) {
 		return true
@@ -348,6 +399,20 @@ func (c *GrafanaDashboardController) shouldEnqueue(oldCm, newCm *corev1.ConfigMa
 		return true
 	}
 	return false
+}
+
+// markSyncPending flags an already tracked ConfigMap as still needing reconciliation.
+// Untracked ConfigMaps need no flag because shouldEnqueue already re-enqueues them on resync.
+func (c *GrafanaDashboardController) markSyncPending(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	state, ok := c.uidMap[key]
+	if !ok {
+		return
+	}
+	state.pendingSync = true
+	c.uidMap[key] = state
 }
 
 func (c *GrafanaDashboardController) cleanupOrphanDashboards(ctx context.Context, indexer cache.Indexer) error {
@@ -414,6 +479,7 @@ func (c *GrafanaDashboardController) cleanupOrphanDashboards(ctx context.Context
 	// Update the controller's map with the fresh state discovered from Kubernetes.
 	// We perform a surgical update instead of a full overwrite to minimize the risk
 	// of overwriting a concurrent syncHandler update for a specific ConfigMap.
+	c.mu.Lock()
 	// 1. Remove keys from the map that are no longer present in Kubernetes as desired dashboards.
 	for key := range c.uidMap {
 		if _, exists := newUIDMap[key]; !exists {
@@ -428,9 +494,17 @@ func (c *GrafanaDashboardController) cleanupOrphanDashboards(ctx context.Context
 	for key, newState := range newUIDMap {
 		oldState, exists := c.uidMap[key]
 		if !exists || oldState.folder != newState.folder || !uidsMatch(oldState.uids, newState.uids) {
+			// Orphan cleanup never pushes dashboards to Grafana, so it cannot prove that a
+			// ConfigMap is in sync: a tracked pending reconciliation must survive the refresh,
+			// and an entry discovered here for the first time was never reconciled at all
+			// (e.g. its first sync failed before it could be tracked). Both stay pending until
+			// updateDashboard succeeds, otherwise shouldEnqueue would skip every resync and the
+			// dashboard would stay missing from Grafana until the ConfigMap changed.
+			newState.pendingSync = !exists || oldState.pendingSync
 			c.uidMap[key] = newState
 		}
 	}
+	c.mu.Unlock()
 
 	folderUIDsWithDashboards := make(map[string]struct{})
 	for _, d := range dashboards {
@@ -614,7 +688,16 @@ func (c *GrafanaDashboardController) resolveDashboardUID(dashboard map[string]an
 // pattern while still supporting multi-dashboard ConfigMaps by accumulating errors and
 // ensuring sibling dashboards are not blocked by a failure in one.
 func (c *GrafanaDashboardController) updateDashboard(ctx context.Context, newObj *corev1.ConfigMap) error {
+	cmKey, err := cache.MetaNamespaceKeyFunc(newObj)
+	if err != nil {
+		return fmt.Errorf("failed to get key for ConfigMap: %w", err)
+	}
+
 	if err := c.lockReconcile(ctx); err != nil {
+		// The reconcile slot can stay busy past the timeout (e.g. while a slow orphan sweep
+		// runs), so the dashboards may not reflect this ConfigMap. Flag it as pending so the
+		// next resync retries instead of trusting the stale tracked state.
+		c.markSyncPending(cmKey)
 		return err
 	}
 	defer c.unlockReconcile()
@@ -624,6 +707,9 @@ func (c *GrafanaDashboardController) updateDashboard(ctx context.Context, newObj
 	if folderTitle != "" {
 		folderUID = c.createCustomFolder(ctx, folderTitle)
 		if folderUID == "" {
+			// Nothing was reconciled, so make sure a later resync retries instead of
+			// treating the tracked state as up to date.
+			c.markSyncPending(cmKey)
 			return errors.New("failed to get folder uid")
 		}
 	}
@@ -633,11 +719,6 @@ func (c *GrafanaDashboardController) updateDashboard(ctx context.Context, newObj
 	annotations := newObj.Annotations
 	if strings.ToLower(annotations[SetHomeDashboardKey]) == "true" && labels[HomeDashboardUIDKey] != "" {
 		homeDashboardUID = labels[HomeDashboardUIDKey]
-	}
-
-	cmKey, err := cache.MetaNamespaceKeyFunc(newObj)
-	if err != nil {
-		return fmt.Errorf("failed to get key for ConfigMap: %w", err)
 	}
 
 	var errs []error
@@ -697,7 +778,9 @@ func (c *GrafanaDashboardController) updateDashboard(ctx context.Context, newObj
 	// Immediate cleanup for keys removed from this ConfigMap.
 	// We compare the UIDs we just identified as desired (currentUIDs) against
 	// the UIDs we knew about from the previous successful reconcile (oldUIDs).
+	c.mu.RLock()
 	oldState := c.uidMap[cmKey]
+	c.mu.RUnlock()
 
 	// Find UIDs that were in the map but are not in the current ConfigMap data
 	currentSet := make(map[string]struct{}, len(currentUIDs))
@@ -720,10 +803,13 @@ func (c *GrafanaDashboardController) updateDashboard(ctx context.Context, newObj
 	}
 
 	// Update the map with current state + those that failed to delete.
+	c.mu.Lock()
 	c.uidMap[cmKey] = trackedState{
-		uids:   append(currentUIDs, failedDeletions...),
-		folder: folderTitle,
+		uids:        append(currentUIDs, failedDeletions...),
+		folder:      folderTitle,
+		pendingSync: len(errs) > 0,
 	}
+	c.mu.Unlock()
 
 	// Perform immediate folder cleanup.
 	// 1. Check the CURRENT folder (in case all dashboards were removed from it but CM still exists)
