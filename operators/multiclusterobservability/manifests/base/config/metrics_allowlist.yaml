@@ -147,6 +147,7 @@ data:
       - kube_node_status_capacity_pods
       - kube_node_status_condition
       - kube_persistentvolume_status_phase
+      - kube_persistentvolumeclaim_resource_requests_storage_bytes
       - kube_pod_container_resource_limits
       - kube_pod_container_resource_limits_cpu_cores
       - kube_pod_container_resource_limits_memory_bytes
@@ -161,6 +162,10 @@ data:
       - kubelet_runtime_operations_duration_seconds_sum
       - kubelet_volume_stats_available_bytes
       - kubelet_volume_stats_capacity_bytes
+      - kubevirt_cdi_pvc_allocated_size_bytes
+      - kubevirt_cdi_pvc_filesystem_overhead_bytes
+      - kubevirt_cdi_pvc_original_requested_size_bytes
+      - kubevirt_cdi_storageprofile_info
       - kubevirt_hco_system_health_status
       - kubevirt_hyperconverged_operator_health_status
       - kubevirt_vm_cpu_usage_seconds_total

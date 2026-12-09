@@ -67,11 +67,14 @@ check-alerts-metrics:
 		--additional-scrape-configs=$(PLATFORM_DASH_DIR)/scrape-config.yaml
 	@rm -d $(TMPDIR)/dash-metrics
 
+# These PVC sizing inputs are consumed by the addon's Perses dashboard, not the local Grafana dashboards.
+PVC_SIZING_METRICS = kube_persistentvolumeclaim_resource_requests_storage_bytes,kubevirt_cdi_pvc_allocated_size_bytes,kubevirt_cdi_pvc_filesystem_overhead_bytes,kubevirt_cdi_pvc_original_requested_size_bytes,kubevirt_cdi_storageprofile_info,kubevirt_vm_disk_allocated_size_bytes
+
 check-virtualization-metrics: 
 	@echo "--> Checking virtualization metrics:"
 	@$(CURDIR)/scripts/extract-dashboards-metrics.sh -d $(VIRTUALIZATION_DASH_DIR) --preprocess "sed 's/\$${status:raw}/1/g; s/\$$operator_health/==1/g; s/\$$days_in_status_gt/0/g; s/\$$days_in_status_lt/0/g'" | tr '\n' ',' > $(TMPDIR)/dash-metrics
 	@go run cmd/dashcheck/main.go --scrape-configs=$(VIRTUALIZATION_DASH_DIR)/scrape-config.yaml \
-		--dashboard-metrics=$$(cat $(TMPDIR)/dash-metrics) \
+		--dashboard-metrics=$$(cat $(TMPDIR)/dash-metrics)$(PVC_SIZING_METRICS) \
 		--additional-scrape-configs=$(PLATFORM_DASH_DIR)/scrape-config.yaml,$(ALERTS_DASH_DIR)/scrape-config.yaml \
 		--ignored-scrapeconfig-metrics=container_memory_rss,node_memory_SwapFree_bytes,node_memory_SwapTotal_bytes,node_pressure_memory_waiting_seconds_total,kube_pod_resource_request,kube_pod_labels,kubevirt_vmi_launcher_memory_overhead_bytes
 	@rm -d $(TMPDIR)/dash-metrics
