@@ -282,7 +282,7 @@ func (r *MCORenderer) renderMetricsInspectorDeployment(
 	)
 	inspectorContainer.Args = append(inspectorContainer.Args, retArgs...)
 	inspectorContainer.Args = append(inspectorContainer.Args, objArgs...)
-	inspectorArgs, err := util.SetTLSSecurityConfiguration(ctx, inspectorContainer.Args, "--tls-cipher-suites=", "--tls-min-version=")
+	inspectorArgs, err := util.SetTLSSecurityConfiguration(ctx, inspectorContainer.Args, "--tls-cipher-suites=", "--tls-min-version=", "")
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +310,7 @@ func (r *MCORenderer) renderMetricsInspectorDeployment(
 		}
 		kubeRbacProxyContainer.ImagePullPolicy = mcoconfig.GetImagePullPolicy(r.cr.Spec)
 
-		args, err := util.SetTLSSecurityConfiguration(ctx, kubeRbacProxyContainer.Args, "--tls-cipher-suites=", "--tls-min-version=")
+		args, err := util.SetTLSSecurityConfiguration(ctx, kubeRbacProxyContainer.Args, "--tls-cipher-suites=", "--tls-min-version=", "--tls-curve-preferences=")
 		if err != nil {
 			return nil, err
 		}

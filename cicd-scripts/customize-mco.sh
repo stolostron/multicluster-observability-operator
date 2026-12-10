@@ -20,6 +20,18 @@ LATEST_SNAPSHOT=${LATEST_SNAPSHOT:-$(get_latest_acm_snapshot)}
 export MULTICLUSTER_OBSERVABILITY_ADDON_IMAGE_REF="quay.io:443/acm-d/acm-multicluster-observability-addon-rhel9:$VERSION-dev"
 export OBO_PROMETHEUS_OPERATOR_IMAGE_REF="quay.io:443/acm-d/obo-prometheus-rhel9-operator:$VERSION-dev"
 
+# The TLS curve preferences wiring requires a kube-rbac-proxy image built from
+# openshift/kube-rbac-proxy with --tls-curve-preferences support (stolostron
+# submodule move, 2026-11-05). The last timestamped ACM snapshot predates it,
+# so pin the component to the floating latest-<version> mirror tag when it
+# exists (openshift/release#89912); branches without mirror jobs keep the
+# snapshot behavior.
+KUBE_RBAC_PROXY_IMAGE_REF=""
+if curl -s "https://quay.io/api/v1/repository/stolostron/kube-rbac-proxy/tag/?filter_tag_name=like:latest-${VERSION}&limit=5&onlyActiveTags=true" |
+  jq -e --arg t "latest-${VERSION}" 'any(.tags[]?; .name == $t)' >/dev/null 2>&1; then
+  KUBE_RBAC_PROXY_IMAGE_REF="quay.io/stolostron/kube-rbac-proxy:latest-${VERSION}"
+fi
+
 if [[ -n ${IS_KIND_ENV} ]]; then
   source ./tests/run-in-kind/env.sh
 fi
@@ -52,6 +64,10 @@ update_mco_cr() {
   if [[ -n ${OBSERVATORIUM_OPERATOR_IMAGE_REF} ]]; then
     "${SED_COMMAND[@]}" "/annotations.*/a \ \ \ \ mco-metrics_collector-image: ${OBSERVATORIUM_OPERATOR_IMAGE_REF}" ${ROOTDIR}/examples/mco/e2e/v1beta2/observability.yaml
     "${SED_COMMAND[@]}" "/annotations.*/a \ \ \ \ mco-metrics_collector-image: ${OBSERVATORIUM_OPERATOR_IMAGE_REF}" ${ROOTDIR}/examples/mco/e2e/v1beta2/*/observability.yaml
+  fi
+  if [[ -n ${KUBE_RBAC_PROXY_IMAGE_REF} ]]; then
+    "${SED_COMMAND[@]}" "/annotations.*/a \ \ \ \ mco-kube_rbac_proxy-image: ${KUBE_RBAC_PROXY_IMAGE_REF}" ${ROOTDIR}/examples/mco/e2e/v1beta2/observability.yaml
+    "${SED_COMMAND[@]}" "/annotations.*/a \ \ \ \ mco-kube_rbac_proxy-image: ${KUBE_RBAC_PROXY_IMAGE_REF}" ${ROOTDIR}/examples/mco/e2e/v1beta2/*/observability.yaml
   fi
   if [[ -n ${MULTICLUSTER_OBSERVABILITY_ADDON_IMAGE_REF} ]]; then
     "${SED_COMMAND[@]}" "/annotations.*/a \ \ \ \ mco-multicluster_observability_addon-image: ${MULTICLUSTER_OBSERVABILITY_ADDON_IMAGE_REF}" ${ROOTDIR}/examples/mco/e2e/v1beta2/observability.yaml

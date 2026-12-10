@@ -591,10 +591,11 @@ func TestNoUpdateObservatoriumCR(t *testing.T) {
 	}
 
 	oldSpecBytes, _ := yaml.Marshal(createdObservatoriumCR.Spec)
-	tlsMinVersion, tlsCipherSuites, _ := tlsutil.GetTLSSecurityConfiguration(context.TODO())
+	tlsMinVersion, tlsCipherSuites, tlsCurvePreferences, _ := tlsutil.GetTLSSecurityConfiguration(context.TODO())
 	newSpec, _ := newDefaultObservatoriumSpec(cl, mco, storageClassName, "", observatoriumv1alpha1.TLSProfileSpec{
-		CipherSuites: tlsCipherSuites,
-		MinVersion:   tlsMinVersion,
+		CipherSuites:     tlsCipherSuites,
+		MinVersion:       tlsMinVersion,
+		CurvePreferences: tlsCurvePreferences,
 	})
 	newSpecBytes, _ := yaml.Marshal(newSpec)
 

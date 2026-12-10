@@ -84,15 +84,39 @@ func GetOrCreateTLSConfig(ctx context.Context) (func(*tls.Config), error) {
 		return nil, err
 	}
 
-	tlsConfig, unsupportedCiphers := tlsutil.NewTLSConfigFromProfile(*profileSpec)
+	baseConfig, unsupportedCiphers := tlsutil.NewTLSConfigFromProfile(*profileSpec)
 	if len(unsupportedCiphers) > 0 {
 		log.Info("TLS configuration contains unsupported ciphers that will be ignored", "ciphers", unsupportedCiphers)
+	}
+
+	// NewTLSConfigFromProfile only applies MinTLSVersion and ciphers; it does not yet handle
+	// the TLSSecurityProfile.Groups field. Layer the configured named groups (curve preferences)
+	// on top so in-process TLS servers honor them. CurvePreferences applies to both TLS 1.2 and 1.3.
+	curves := convertTLSGroups(profileSpec.Groups)
+	tlsConfig = func(c *tls.Config) {
+		baseConfig(c)
+		if len(curves) > 0 {
+			c.CurvePreferences = curves
+		}
 	}
 
 	return tlsConfig, nil
 }
 
-func SetTLSSecurityConfiguration(ctx context.Context, args []string, tlsCipherSuitesArg string, minTLSversionArg string) ([]string, error) {
+// SetTLSSecurityConfiguration appends or overwrites the cipher-suite, min-version and
+// curve-preferences flags on a container args slice based on the cluster TLS profile.
+// The flags are applied in one pass because callers always set all of them together.
+// Pass an empty tlsCurvePreferencesArg to skip curve preferences (e.g. for binaries whose
+// flag is not yet available). Curve preferences are emitted as numeric crypto/tls CurveID
+// values (e.g. "29,23"), the format kube-rbac-proxy expects for --tls-curve-preferences;
+// use SetTLSGroups for binaries that take IANA group names instead.
+func SetTLSSecurityConfiguration(
+	ctx context.Context,
+	args []string,
+	tlsCipherSuitesArg string,
+	minTLSversionArg string,
+	tlsCurvePreferencesArg string,
+) ([]string, error) {
 	tlsProfileSpec, err := GetOrCreateTLSProfileSpec(ctx)
 	if err != nil {
 		log.Error(err, "unable to get TLS security configuration")
@@ -104,7 +128,60 @@ func SetTLSSecurityConfiguration(ctx context.Context, args []string, tlsCipherSu
 		args = setArg(args, tlsCipherSuitesArg, strings.Join(ianaCiphers, ","))
 	}
 	args = setArg(args, minTLSversionArg, string(tlsProfileSpec.MinTLSVersion))
+
+	if tlsCurvePreferencesArg != "" {
+		if csv := curvePreferencesCSV(tlsProfileSpec.Groups); csv != "" {
+			args = setArg(args, tlsCurvePreferencesArg, csv)
+		}
+	}
 	return args, nil
+}
+
+// SetTLSGroups appends or overwrites the given TLS named-groups flag on a container args slice
+// based on the cluster TLS profile's Groups field. The flag value is the comma-separated list of
+// group names (IANA "TLS Supported Groups" registry form, e.g. "X25519,secp256r1"). It is a no-op
+// when the profile configures no groups. Only pass a groups flag for binaries that support it.
+func SetTLSGroups(ctx context.Context, args []string, tlsGroupsArg string) ([]string, error) {
+	tlsProfileSpec, err := GetOrCreateTLSProfileSpec(ctx)
+	if err != nil {
+		log.Error(err, "unable to get TLS security configuration")
+		return nil, err
+	}
+
+	if groups := tlsGroupNames(tlsProfileSpec.Groups); len(groups) > 0 {
+		args = setArg(args, tlsGroupsArg, strings.Join(groups, ","))
+	}
+	return args, nil
+}
+
+// convertTLSGroups converts OpenShift TLSGroup values to crypto/tls CurveIDs for use as
+// tls.Config.CurvePreferences, using the shared library-go mapping. Groups this build does not
+// recognize are logged and skipped rather than failing.
+func convertTLSGroups(groups []ocinfrav1.TLSGroup) []tls.CurveID {
+	curves, unrecognized := libgocrypto.TLSGroupsToCurveIDs(groups)
+	if len(unrecognized) > 0 {
+		log.Info("ignoring TLS groups not supported by this build", "groups", unrecognized)
+	}
+	return curves
+}
+
+// tlsGroupNames returns the supported group names as strings, preserving order. Groups with no
+// crypto/tls equivalent are logged and skipped so downstream binaries are not handed a value their
+// Go runtime cannot apply.
+func tlsGroupNames(groups []ocinfrav1.TLSGroup) []string {
+	names := make([]string, 0, len(groups))
+	var unrecognized []ocinfrav1.TLSGroup
+	for _, g := range groups {
+		if _, ok := libgocrypto.TLSGroupToCurveID(g); ok {
+			names = append(names, string(g))
+			continue
+		}
+		unrecognized = append(unrecognized, g)
+	}
+	if len(unrecognized) > 0 {
+		log.Info("ignoring TLS groups not supported by this build", "groups", unrecognized)
+	}
+	return names
 }
 
 // FetchTLSAdherencePolicy retrieves the current TLS adherence policy from the
@@ -125,11 +202,15 @@ func FetchTLSAdherencePolicy(ctx context.Context) (ocinfrav1.TLSAdherencePolicy,
 	return tap, nil
 }
 
-func GetTLSSecurityConfiguration(ctx context.Context) (minTLSVersion, cipherSuites string, err error) {
+// GetTLSSecurityConfiguration returns the TLS min version, comma-separated IANA
+// cipher suites and comma-separated numeric curve preferences (crypto/tls
+// CurveID values) from the cluster TLS profile. Curve preferences are empty
+// when the profile configures no groups.
+func GetTLSSecurityConfiguration(ctx context.Context) (minTLSVersion, cipherSuites, curvePreferences string, err error) {
 	tlsProfileSpec, err := GetOrCreateTLSProfileSpec(ctx)
 	if err != nil {
 		log.Error(err, "unable to get TLS security configuration")
-		return "", "", err
+		return "", "", "", err
 	}
 
 	ianaCiphers := filterConfigurableCiphers(libgocrypto.OpenSSLToIANACipherSuites(tlsProfileSpec.Ciphers))
@@ -139,7 +220,23 @@ func GetTLSSecurityConfiguration(ctx context.Context) (minTLSVersion, cipherSuit
 	}
 	cipherSuites = strings.Join(ianaCiphers, ",")
 	minTLSVersion = string(tlsProfileSpec.MinTLSVersion)
+	curvePreferences = curvePreferencesCSV(tlsProfileSpec.Groups)
 	return
+}
+
+// curvePreferencesCSV converts OpenShift TLSGroup values to the comma-separated
+// numeric CurveID form (e.g. "29,23") used by kube-rbac-proxy and the
+// Observatorium CR curvePreferences field.
+func curvePreferencesCSV(groups []ocinfrav1.TLSGroup) string {
+	curves := convertTLSGroups(groups)
+	if len(curves) == 0 {
+		return ""
+	}
+	nums := make([]string, len(curves))
+	for i, c := range curves {
+		nums[i] = strconv.Itoa(int(c))
+	}
+	return strings.Join(nums, ",")
 }
 
 func SetTLSClientFunc(fn func() (client.Client, error)) {

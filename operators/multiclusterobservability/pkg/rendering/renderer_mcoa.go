@@ -195,8 +195,8 @@ func (r *MCORenderer) renderMCOADeployment(
 		}
 		kubeRbacProxyContainer.ImagePullPolicy = mcoconfig.GetImagePullPolicy(r.cr.Spec)
 
-		// Inject OpenShift cluster TLS profile (cipher suites & min TLS version)
-		args, err := util.SetTLSSecurityConfiguration(ctx, kubeRbacProxyContainer.Args, "--tls-cipher-suites=", "--tls-min-version=")
+		// Inject OpenShift cluster TLS profile (cipher suites, min TLS version & curve preferences)
+		args, err := util.SetTLSSecurityConfiguration(ctx, kubeRbacProxyContainer.Args, "--tls-cipher-suites=", "--tls-min-version=", "--tls-curve-preferences=")
 		if err != nil {
 			return nil, err
 		}

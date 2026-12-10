@@ -725,7 +725,3 @@ type MultiClusterObservabilityList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []MultiClusterObservability `json:"items"`
 }
-
-func init() {
-	SchemeBuilder.Register(&MultiClusterObservability{}, &MultiClusterObservabilityList{})
-}

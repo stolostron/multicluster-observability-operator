@@ -7,6 +7,7 @@ package proxy
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	configv1 "github.com/openshift/api/config/v1"
+	libgocrypto "github.com/openshift/library-go/pkg/crypto"
 	k8sapiflag "k8s.io/component-base/cli/flag"
 	"k8s.io/klog/v2"
 )
@@ -33,6 +36,29 @@ type TLSOptions struct {
 
 	MinTLSVersion string
 	CipherSuites  []string
+	// NamedGroups is the list of TLS named groups (IANA "TLS Supported Groups" names,
+	// e.g. "X25519", "secp256r1") to use as CurvePreferences. Empty uses Go's defaults.
+	NamedGroups []string
+}
+
+// tlsCurvePreferences converts TLS named-group names to crypto/tls CurveIDs using the shared
+// library-go mapping, logging and skipping any the runtime does not recognize so an unknown group
+// never breaks the server.
+func tlsCurvePreferences(groups []string) []tls.CurveID {
+	apiGroups := make([]configv1.TLSGroup, len(groups))
+	for i, g := range groups {
+		apiGroups[i] = configv1.TLSGroup(g)
+	}
+
+	curves, unrecognized := libgocrypto.TLSGroupsToCurveIDs(apiGroups)
+	for _, g := range unrecognized {
+		klog.Warningf("ignoring unsupported TLS group %q", g)
+	}
+	if curves == nil {
+		// Preserve the prior contract of returning an empty, non-nil slice.
+		curves = []tls.CurveID{}
+	}
+	return curves
 }
 
 // reloadingTransport wraps http.Transport to allow for safe, concurrent reloading of TLS configuration.
@@ -205,6 +231,16 @@ func (t *reloadingTransport) reloadTLSConfig() error {
 		RootCAs:      caCertPool,
 		MinVersion:   minVersion,
 		CipherSuites: cipherSuiteIDs,
+	}
+
+	// Fail closed: if named groups were explicitly configured but none are usable by this build,
+	// refuse rather than silently falling back to Go's defaults (which would drop the restriction).
+	curves := tlsCurvePreferences(t.opts.NamedGroups)
+	if len(t.opts.NamedGroups) > 0 && len(curves) == 0 {
+		return fmt.Errorf("no supported TLS groups in %q", t.opts.NamedGroups)
+	}
+	if len(curves) > 0 {
+		newTLSConfig.CurvePreferences = curves
 	}
 
 	t.mutex.Lock()
