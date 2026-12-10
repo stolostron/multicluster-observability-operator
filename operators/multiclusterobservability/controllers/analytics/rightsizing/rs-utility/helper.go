@@ -5,15 +5,8 @@
 package rsutility
 
 import (
-	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
-
-// IsPlatformFeatureConfigured checks if the Platform feature is enabled
-func IsPlatformFeatureConfigured(mco *mcov1beta2.MultiClusterObservability) bool {
-	return mco.Spec.Capabilities != nil &&
-		mco.Spec.Capabilities.Platform != nil
-}
 
 // RightSizingFlags are the right-sizing enabled flags of the MCO CR.
 type RightSizingFlags struct {

@@ -19,13 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// ComponentType represents the type of right-sizing component
-type ComponentType string
-
 const (
-	ComponentTypeNamespace      ComponentType = "namespace"
-	ComponentTypeVirtualization ComponentType = "virtualization"
-
 	// RSManagedByLabel is applied to all RS resources for label-based discovery during cleanup.
 	RSManagedByLabel = "observability.open-cluster-management.io/managed-by"
 	RSManagedByValue = "analytics-rightsizing"
@@ -41,28 +35,28 @@ const (
 	legacyVirtPlacementBindingName = "rs-virt-policyset-binding"
 )
 
-// GetComponentConfig extracts the configuration for a specific component type from MCO
-func GetComponentConfig(mco *mcov1beta2.MultiClusterObservability, componentType ComponentType) (bool, string, error) {
-	if !IsPlatformFeatureConfigured(mco) {
-		return false, "", nil
+// LegacyPolicyNamespaces returns the namespaces that held unlabeled pre-GA namespace
+// and virtualization Policy resources. A deprecated namespaceBinding is honored
+// for this cleanup only. An empty value uses DefaultNamespace.
+func LegacyPolicyNamespaces(mco *mcov1beta2.MultiClusterObservability) (string, string) {
+	nsNS, virtNS := DefaultNamespace, DefaultNamespace
+	if mco == nil || mco.Spec.Capabilities == nil || mco.Spec.Capabilities.Platform == nil {
+		return nsNS, virtNS
 	}
-
-	switch componentType {
-	case ComponentTypeNamespace:
-		enabled := mco.Spec.Capabilities.Platform.Analytics.NamespaceRightSizingRecommendation.Enabled
-		binding := mco.Spec.Capabilities.Platform.Analytics.NamespaceRightSizingRecommendation.NamespaceBinding
-		return enabled, binding, nil
-	case ComponentTypeVirtualization:
-		enabled := mco.Spec.Capabilities.Platform.Analytics.VirtualizationRightSizingRecommendation.Enabled
-		binding := mco.Spec.Capabilities.Platform.Analytics.VirtualizationRightSizingRecommendation.NamespaceBinding
-		return enabled, binding, nil
-	default:
-		return false, "", fmt.Errorf("unknown component type: %s", componentType)
+	analytics := mco.Spec.Capabilities.Platform.Analytics
+	// SA1019: these reads are the remaining use of the deprecated field, limited to unlabeled pre-GA Policy cleanup.
+	nsBinding := analytics.NamespaceRightSizingRecommendation.NamespaceBinding        //nolint:staticcheck
+	virtBinding := analytics.VirtualizationRightSizingRecommendation.NamespaceBinding //nolint:staticcheck
+	if nsBinding != "" {
+		nsNS = nsBinding
 	}
+	if virtBinding != "" {
+		virtNS = virtBinding
+	}
+	return nsNS, virtNS
 }
 
 // CleanupRSResourcesByLabel deletes all right-sizing resources across namespaces using the managed-by label.
-// This catches resources that may have been created in a different namespace due to NamespaceBinding changes.
 // ConfigMaps are included — use this only in full deletion (MCO CR deleted) or after the all-off MCOA teardown wait.
 func CleanupRSResourcesByLabel(ctx context.Context, c client.Client) error {
 	log.Info("rs - label-based cleanup of all right-sizing resources")
@@ -196,9 +190,9 @@ func CleanupLegacyPolicyResourcesByLabel(ctx context.Context, c client.Client) e
 	return errors.Join(errs...)
 }
 
-// CleanupLegacyPolicyResourcesByName deletes Policy, PlacementBinding, and Placement resources
-// by their well-known pre-GA names. This handles 2.16 resources that may not have RS labels.
-// ConfigMaps are NOT deleted. NotFound and CRD-missing errors are silently ignored.
+// CleanupLegacyPolicyResourcesByName deletes unlabeled pre-GA Policy, PlacementBinding, and Placement
+// resources from the given namespaces. ConfigMaps are not deleted.
+// NotFound and CRD-missing errors are ignored.
 func CleanupLegacyPolicyResourcesByName(ctx context.Context, c client.Client, nsNamespace, virtNamespace string) error {
 	log.Info("rs - name-based cleanup of legacy Policy resources", "nsNamespace", nsNamespace, "virtNamespace", virtNamespace)
 

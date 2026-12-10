@@ -62,7 +62,8 @@ func newTestMCOWithBothRS(nsEnabled, virtEnabled bool) *mcov1beta2.MultiClusterO
 	}
 }
 
-func newTestMCO(binding string, enabled bool, paused bool) *mcov1beta2.MultiClusterObservability {
+// newTestMCO builds an MCO fixture with the namespace right-sizing flag and optional pause annotation.
+func newTestMCO(enabled bool, paused bool) *mcov1beta2.MultiClusterObservability {
 	mco := &mcov1beta2.MultiClusterObservability{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "observability",
@@ -73,8 +74,7 @@ func newTestMCO(binding string, enabled bool, paused bool) *mcov1beta2.MultiClus
 				Platform: &mcov1beta2.PlatformCapabilitiesSpec{
 					Analytics: mcov1beta2.PlatformAnalyticsSpec{
 						NamespaceRightSizingRecommendation: mcov1beta2.PlatformRightSizingRecommendationSpec{
-							Enabled:          enabled,
-							NamespaceBinding: binding,
+							Enabled: enabled,
 						},
 					},
 				},
@@ -157,7 +157,7 @@ func TestEnsureRightSizingDefaultsPreservesExistingValue(t *testing.T) {
 func TestAnalyticsReconciler_FeatureEnabled(t *testing.T) {
 	scheme := setupTestScheme(t)
 
-	mco := newTestMCO("custom-ns", true, false)
+	mco := newTestMCO(true, false)
 
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -172,7 +172,7 @@ func TestAnalyticsReconciler_FeatureEnabled(t *testing.T) {
 func TestAnalyticsReconciler_FeatureDisabled(t *testing.T) {
 	scheme := setupTestScheme(t)
 
-	mco := newTestMCO("", false, false)
+	mco := newTestMCO(false, false)
 
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -187,7 +187,7 @@ func TestAnalyticsReconciler_FeatureDisabled(t *testing.T) {
 func TestAnalyticsReconciler_PausedAnnotation(t *testing.T) {
 	scheme := setupTestScheme(t)
 
-	mco := newTestMCO("", true, true)
+	mco := newTestMCO(true, true)
 
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -550,7 +550,7 @@ func TestReconcile_LeavesADCRightSizingVariablesToMainController(t *testing.T) {
 
 func TestSyncRightSizingStateToADC_DelegatingEnabled(t *testing.T) {
 	scheme := setupTestScheme(t)
-	mco := newTestMCO("", true, false)
+	mco := newTestMCO(true, false)
 	mco.Spec.Capabilities.Platform.Analytics.WorkloadRightSizingRecommendation.Enabled = false
 	mco.Spec.Capabilities.Platform.Analytics.PodRightSizingRecommendation.Enabled = false
 
@@ -657,7 +657,7 @@ func TestSyncRightSizingStateToADC_BothEnabled(t *testing.T) {
 
 func TestSyncRightSizingStateToADC_ADCNotFound(t *testing.T) {
 	scheme := setupTestScheme(t)
-	mco := newTestMCO("", true, false)
+	mco := newTestMCO(true, false)
 
 	// No ADC created — should return nil (not an error)
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mco).Build()
@@ -781,7 +781,7 @@ func TestSyncRightSizingStateToADC_DeletionForcesDisabled(t *testing.T) {
 
 func TestReconcile_MigrationRunsOnce(t *testing.T) {
 	scheme := setupTestScheme(t)
-	mco := newTestMCO("open-cluster-management-global-set", true, false)
+	mco := newTestMCO(true, false)
 
 	// Pre-create labeled legacy Policy and PlacementBinding to verify they are actually deleted.
 	rsLabels := map[string]string{"observability.open-cluster-management.io/managed-by": "analytics-rightsizing"}

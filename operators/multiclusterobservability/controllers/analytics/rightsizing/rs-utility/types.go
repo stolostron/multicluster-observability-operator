@@ -10,5 +10,5 @@ import (
 
 var log = logf.Log.WithName("rs-utility")
 
-// DefaultNamespace is the fallback namespace when NamespaceBinding is not set in the MCO CR.
+// DefaultNamespace is the namespace used for unlabeled pre-GA Policy cleanup when namespaceBinding is empty.
 const DefaultNamespace = "open-cluster-management-global-set"

@@ -38,90 +38,14 @@ func rsLabeledMeta(name, namespace string) metav1.ObjectMeta {
 	}
 }
 
-func TestGetComponentConfig(t *testing.T) {
-	tests := []struct {
-		name          string
-		mco           *mcov1beta2.MultiClusterObservability
-		componentType ComponentType
-		wantEnabled   bool
-		wantBinding   string
-		wantErr       bool
-	}{
-		{
-			name: "namespace enabled with binding",
-			mco: &mcov1beta2.MultiClusterObservability{
-				Spec: mcov1beta2.MultiClusterObservabilitySpec{
-					Capabilities: &mcov1beta2.CapabilitiesSpec{
-						Platform: &mcov1beta2.PlatformCapabilitiesSpec{
-							Analytics: mcov1beta2.PlatformAnalyticsSpec{
-								NamespaceRightSizingRecommendation: mcov1beta2.PlatformRightSizingRecommendationSpec{
-									Enabled:          true,
-									NamespaceBinding: "custom-ns",
-								},
-							},
-						},
-					},
-				},
-			},
-			componentType: ComponentTypeNamespace,
-			wantEnabled:   true,
-			wantBinding:   "custom-ns",
-		},
-		{
-			name: "virtualization disabled no binding",
-			mco: &mcov1beta2.MultiClusterObservability{
-				Spec: mcov1beta2.MultiClusterObservabilitySpec{
-					Capabilities: &mcov1beta2.CapabilitiesSpec{
-						Platform: &mcov1beta2.PlatformCapabilitiesSpec{},
-					},
-				},
-			},
-			componentType: ComponentTypeVirtualization,
-			wantEnabled:   false,
-			wantBinding:   "",
-		},
-		{
-			name:          "nil capabilities returns false",
-			mco:           &mcov1beta2.MultiClusterObservability{},
-			componentType: ComponentTypeNamespace,
-			wantEnabled:   false,
-			wantBinding:   "",
-		},
-		{
-			name: "unknown component type returns error",
-			mco: &mcov1beta2.MultiClusterObservability{
-				Spec: mcov1beta2.MultiClusterObservabilitySpec{
-					Capabilities: &mcov1beta2.CapabilitiesSpec{
-						Platform: &mcov1beta2.PlatformCapabilitiesSpec{},
-					},
-				},
-			},
-			componentType: ComponentType("unknown"),
-			wantErr:       true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			enabled, binding, err := GetComponentConfig(tt.mco, tt.componentType)
-			if tt.wantErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tt.wantEnabled, enabled)
-			require.Equal(t, tt.wantBinding, binding)
-		})
-	}
-}
-
+// TestCleanupLegacyPolicyResourcesByName verifies unlabeled pre-GA resources are deleted from the namespace and virtualization namespaces separately.
 func TestCleanupLegacyPolicyResourcesByName(t *testing.T) {
 	scheme := setupRSUtilityScheme(t)
 
-	nsNS := "ns-namespace"
-	virtNS := "virt-namespace"
+	nsNS := DefaultNamespace
+	virtNS := "virt-binding"
 
-	// Pre-create the well-known legacy resources in both namespaces
+	// Distinct namespaces catch a mix-up between the namespace and virtualization cleanup targets.
 	objects := []client.Object{
 		&policyv1.Policy{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPolicyName, Namespace: nsNS}},
 		&policyv1.PlacementBinding{ObjectMeta: metav1.ObjectMeta{Name: legacyNSPlacementBindingName, Namespace: nsNS}},
@@ -142,12 +66,55 @@ func TestCleanupLegacyPolicyResourcesByName(t *testing.T) {
 	}
 }
 
+// TestCleanupLegacyPolicyResourcesByName_NotFoundIsIgnored verifies missing legacy resources do not fail cleanup.
 func TestCleanupLegacyPolicyResourcesByName_NotFoundIsIgnored(t *testing.T) {
 	scheme := setupRSUtilityScheme(t)
 	c := fake.NewClientBuilder().WithScheme(scheme).Build()
 
 	// No resources exist — should succeed without error
-	require.NoError(t, CleanupLegacyPolicyResourcesByName(context.TODO(), c, "ns1", "ns2"))
+	require.NoError(t, CleanupLegacyPolicyResourcesByName(context.TODO(), c, DefaultNamespace, DefaultNamespace))
+}
+
+// TestLegacyPolicyNamespaces verifies a deprecated namespaceBinding is used only as the cleanup namespace.
+func TestLegacyPolicyNamespaces(t *testing.T) {
+	nsNS, virtNS := LegacyPolicyNamespaces(nil)
+	require.Equal(t, DefaultNamespace, nsNS)
+	require.Equal(t, DefaultNamespace, virtNS)
+
+	nsNS, virtNS = LegacyPolicyNamespaces(&mcov1beta2.MultiClusterObservability{
+		Spec: mcov1beta2.MultiClusterObservabilitySpec{
+			Capabilities: &mcov1beta2.CapabilitiesSpec{
+				Platform: &mcov1beta2.PlatformCapabilitiesSpec{
+					Analytics: mcov1beta2.PlatformAnalyticsSpec{
+						NamespaceRightSizingRecommendation: mcov1beta2.PlatformRightSizingRecommendationSpec{
+							NamespaceBinding: "custom-ns",
+						},
+					},
+				},
+			},
+		},
+	})
+	require.Equal(t, "custom-ns", nsNS)
+	require.Equal(t, DefaultNamespace, virtNS)
+
+	nsNS, virtNS = LegacyPolicyNamespaces(&mcov1beta2.MultiClusterObservability{
+		Spec: mcov1beta2.MultiClusterObservabilitySpec{
+			Capabilities: &mcov1beta2.CapabilitiesSpec{
+				Platform: &mcov1beta2.PlatformCapabilitiesSpec{
+					Analytics: mcov1beta2.PlatformAnalyticsSpec{
+						NamespaceRightSizingRecommendation: mcov1beta2.PlatformRightSizingRecommendationSpec{
+							NamespaceBinding: "ns-binding",
+						},
+						VirtualizationRightSizingRecommendation: mcov1beta2.PlatformRightSizingRecommendationSpec{
+							NamespaceBinding: "virt-binding",
+						},
+					},
+				},
+			},
+		},
+	})
+	require.Equal(t, "ns-binding", nsNS)
+	require.Equal(t, "virt-binding", virtNS)
 }
 
 // TestCleanupLegacyPolicyResourcesByLabel_PreservesConfigMap verifies that the migration
