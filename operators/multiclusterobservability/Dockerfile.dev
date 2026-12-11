@@ -1,6 +1,6 @@
 # Copyright Contributors to the Open Cluster Management project
 
-FROM registry.access.redhat.com/ubi9/go-toolset@sha256:b5635db3bbeb6df3fe8491f1234b27238fe3d01f96b1c5389d7acc29418184cb AS builder
+FROM registry.access.redhat.com/ubi9/go-toolset@sha256:bf75869c73cb99363568206518303639d7d333ca2a0300705079a68f17098523 AS builder
 
 WORKDIR /workspace
 COPY go.sum go.mod ./
