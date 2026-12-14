@@ -23,15 +23,16 @@ get_latest_acm_snapshot() {
   # Only switch when every component image resolved via mco-imageTagSuffix has
   # the mirror tag; a partial set would leave pods in ImagePullBackOff. This
   # covers the images MCO renders plus the hub's images-list ConfigMap used by
-  # the endpoint operator.
+  # the endpoint operator. memcached-exporter is temporarily excluded because
+  # its quay repository is private; add it back once it is public.
   MIRROR_READY=true
   for repo in \
     kube-rbac-proxy thanos observatorium observatorium-operator \
     prometheus-alertmanager thanos-receive-controller grafana \
     grafana-dashboard-loader multicluster-observability-operator \
     rbac-query-proxy endpoint-monitoring-operator metrics-collector \
-    multicluster-observability-addon memcached-exporter kube-state-metrics \
-    node-exporter prometheus prometheus-operator prometheus-config-reloader \
+    multicluster-observability-addon kube-state-metrics node-exporter \
+    prometheus prometheus-operator prometheus-config-reloader \
     obo-prometheus-operator; do
     if ! curl -s "https://quay.io/api/v1/repository/stolostron/${repo}/tag/?filter_tag_name=like:${MIRROR_TAG}&limit=5&onlyActiveTags=true" |
       jq -e --arg t "${MIRROR_TAG}" 'any(.tags[]?; .name == $t)' >/dev/null 2>&1; then
