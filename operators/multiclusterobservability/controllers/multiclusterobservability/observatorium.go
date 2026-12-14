@@ -119,7 +119,8 @@ func GenerateObservatoriumCR(
 	}
 	// The curve preferences flow to both spec.api.tls and spec.thanos.tlsProfile,
 	// rendered as --tls.curve-preferences by the observatorium-operator and as
-	// tlsCurves by kube-thanos.
+	// tlsCurves by kube-thanos. Both binaries take Go curve constant names
+	// (e.g. CurveP256), not numeric CurveIDs.
 	tlsProfileSpec := obsv1alpha1.TLSProfileSpec{
 		CipherSuites:     tlsCipherSuites,
 		MinVersion:       tlsMinVersion,
