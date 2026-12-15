@@ -28,7 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
-func TestHCPServiceMonitorIntegration(t *testing.T) {
+func TestHCPMonitoringIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -60,6 +60,9 @@ func TestHCPServiceMonitorIntegration(t *testing.T) {
 	require.NoError(t, directClient.Create(ctx, hc))
 	require.NoError(t, directClient.Create(ctx, newHCPScrapeConfigIn(addonNamespace, etcdHcpComponentLabel, "etcd_server_has_leader")))
 	require.NoError(t, directClient.Create(ctx, newHCPScrapeConfigIn(addonNamespace, apiserverHcpComponentLabel, "apiserver_request_total")))
+	etcdSourceRule := newTestHCPRule(etcdHcpComponentLabel, `sum(grpc_server_started_total{job="etcd"})`)
+	etcdSourceRule.Namespace = addonNamespace
+	require.NoError(t, directClient.Create(ctx, etcdSourceRule))
 	// Leftover from a deleted hosted cluster.
 	leftover := newTestManagedSM(mcoaEtcdSmName, "clusters-deleted")
 	leftover.Spec.Endpoints = []promv1.Endpoint{{Port: "metrics"}}
@@ -74,7 +77,7 @@ func TestHCPServiceMonitorIntegration(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, (&HCPServiceMonitorReconciler{
+	require.NoError(t, (&HCPMonitoringReconciler{
 		Client:      mgr.GetClient(),
 		APIReader:   mgr.GetAPIReader(),
 		Log:         mgr.GetLogger(),
@@ -108,6 +111,23 @@ func TestHCPServiceMonitorIntegration(t *testing.T) {
 			return apierrors.IsNotFound(err)
 		}
 	}
+	ruleExists := func(namespace, name string) func() bool {
+		return func() bool {
+			rule := &promv1.PrometheusRule{}
+			if err := directClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, rule); err != nil {
+				return false
+			}
+			return rule.Labels[ManagedByLabelKey] == ManagedByLabelValue &&
+				rule.Labels[ruleEvaluationScopeLabelKey] == ruleEvaluationScopeLeafValue
+		}
+	}
+	ruleAbsent := func(namespace, name string) func() bool {
+		return func() bool {
+			err := directClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &promv1.PrometheusRule{})
+			return apierrors.IsNotFound(err)
+		}
+	}
+	etcdRuleCopy := hcpRuleNamePrefix + etcdSourceRule.Name
 
 	t.Run("stale ServiceMonitors are pruned at startup", func(t *testing.T) {
 		require.Eventually(t, smAbsent("clusters-deleted", mcoaEtcdSmName), 10*time.Second, 100*time.Millisecond)
@@ -121,6 +141,33 @@ func TestHCPServiceMonitorIntegration(t *testing.T) {
 
 		require.Eventually(t, smExists(hcpNamespace, mcoaEtcdSmName), 10*time.Second, 100*time.Millisecond)
 		require.Eventually(t, smExists(hcpNamespace, mcoaApiServerSmName), 10*time.Second, 100*time.Millisecond)
+		require.Eventually(t, ruleExists(hcpNamespace, etcdRuleCopy), 10*time.Second, 100*time.Millisecond)
+	})
+
+	t.Run("deleted rule copy is recreated", func(t *testing.T) {
+		require.NoError(t, directClient.Delete(ctx, newTestManagedRule(etcdRuleCopy, hcpNamespace)))
+		require.Eventually(t, ruleExists(hcpNamespace, etcdRuleCopy), 10*time.Second, 100*time.Millisecond)
+	})
+
+	t.Run("rule copy whose label is removed is restored", func(t *testing.T) {
+		rule := &promv1.PrometheusRule{}
+		require.NoError(t, directClient.Get(ctx, types.NamespacedName{Namespace: hcpNamespace, Name: etcdRuleCopy}, rule))
+		delete(rule.Labels, ManagedByLabelKey)
+		rule.Spec.Groups[0].Name = "tampered"
+		require.NoError(t, directClient.Update(ctx, rule))
+
+		require.Eventually(t, func() bool {
+			rule := &promv1.PrometheusRule{}
+			if err := directClient.Get(ctx, types.NamespacedName{Namespace: hcpNamespace, Name: etcdRuleCopy}, rule); err != nil {
+				return false
+			}
+			return ruleExists(hcpNamespace, etcdRuleCopy)() && rule.Spec.Groups[0].Name == "g"
+		}, 10*time.Second, 100*time.Millisecond)
+	})
+
+	t.Run("rule copy is deleted when the source rule is removed", func(t *testing.T) {
+		require.NoError(t, directClient.Delete(ctx, etcdSourceRule))
+		require.Eventually(t, ruleAbsent(hcpNamespace, etcdRuleCopy), 10*time.Second, 100*time.Millisecond)
 	})
 
 	t.Run("deleted ServiceMonitor is recreated", func(t *testing.T) {

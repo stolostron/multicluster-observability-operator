@@ -20,9 +20,11 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/stolostron/multicluster-observability-operator/operators/endpointmetrics/pkg/hypershift"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlbuilder "sigs.k8s.io/controller-runtime/pkg/builder"
@@ -37,8 +39,8 @@ import (
 
 const (
 	// hcpReconcileRequestName is the single work queue key of the HCP controller: every event triggers a
-	// full reconciliation of all hosted clusters, which keeps garbage collection of stale ServiceMonitors simple.
-	hcpReconcileRequestName = "hcp-service-monitors"
+	// full reconciliation of all hosted clusters, which keeps garbage collection of stale resources simple.
+	hcpReconcileRequestName = "hcp-monitoring"
 
 	etcdHcpComponentLabel      = "etcd-hcp-user-workload-metrics-collector"
 	apiserverHcpComponentLabel = "apiserver-hcp-user-workload-metrics-collector"
@@ -50,6 +52,13 @@ const (
 	mcoaApiServerSmName = "mcoa-kube-apiserver"
 
 	hcpScrapeInterval = "30s"
+
+	// hcpRuleNamePrefix prefixes the copies of MCOA's HCP PrometheusRules made in the HCP namespaces.
+	hcpRuleNamePrefix = "mcoa-"
+	// Without this label, the UWL stack would send the rules to Thanos Ruler, whose results are not exposed
+	// by the UWL Prometheus /federate endpoint scraped by MCOA's HCP ScrapeConfigs.
+	ruleEvaluationScopeLabelKey  = "openshift.io/prometheus-rule-evaluation-scope"
+	ruleEvaluationScopeLeafValue = "leaf-prometheus"
 
 	// hcpMissingClusterIDRequeue bounds how long we wait before retrying hosted clusters whose
 	// spec.clusterID has not been defaulted yet by the HyperShift operator.
@@ -92,13 +101,18 @@ type hcpClusterIdentity struct {
 	name string
 }
 
-// HCPServiceMonitorReconciler creates, for each HyperShift hosted cluster running on this cluster, ServiceMonitors
+// HCPMonitoringReconciler creates, for each HyperShift hosted cluster running on this cluster, ServiceMonitors
 // scraping the hosted control plane's etcd and kube-apiserver. They are picked up by the UWL Prometheus, and
 // MCOA's HCP ScrapeConfigs federate the resulting series. Each series is stamped with the hosted cluster identity
 // (clusterID, cluster) and this cluster's identity (managementclusterID, managementcluster), which MCOA requires.
 //
+// It also copies MCOA's HCP PrometheusRules into each HCP namespace. MCOA delivers them to the addon namespace,
+// which is labeled for cluster monitoring and thus evaluated by the platform Prometheus, while the HCP series are
+// only in the UWL Prometheus. The copies are evaluated by the UWL Prometheus, which enforces the HCP namespace
+// on their selectors, matching the HCP series.
+//
 // It runs as a dedicated controller so that failures or slow API calls cannot delay the CMO config reconciliation.
-type HCPServiceMonitorReconciler struct {
+type HCPMonitoringReconciler struct {
 	Client client.Client
 	// APIReader is used to list HostedClusters without an informer, so that a missing HyperShift CRD is
 	// handled gracefully and the CRD being installed later is picked up without restarting.
@@ -112,14 +126,20 @@ type HCPServiceMonitorReconciler struct {
 // HCPCacheByObject returns the cache restrictions for the objects only used by the HCP controller.
 func HCPCacheByObject(namespace string) map[client.Object]cache.ByObject {
 	return map[client.Object]cache.ByObject{
-		// OpenShift ships many large PrometheusRules, while only the ones delivered by MCOA are relevant.
+		// OpenShift ships many large PrometheusRules, while only the ones delivered by MCOA (sources) and the
+		// copies managed by this controller (in the HCP namespaces) are relevant.
 		&promv1.PrometheusRule{}: {
-			Namespaces: map[string]cache.Config{namespace: {}},
+			Namespaces: map[string]cache.Config{
+				namespace: {},
+				cache.AllNamespaces: {
+					LabelSelector: k8slabels.SelectorFromSet(k8slabels.Set{ManagedByLabelKey: ManagedByLabelValue}),
+				},
+			},
 		},
 	}
 }
 
-func (r *HCPServiceMonitorReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+func (r *HCPMonitoringReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	if r.ClusterID == "" {
 		return ctrl.Result{}, errors.New("cluster ID is required to stamp HCP metrics")
 	}
@@ -129,18 +149,19 @@ func (r *HCPServiceMonitorReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	metricsByComponent := make(map[string][]string, len(hcpComponents))
+	configByComponent := make(map[string]hcpComponentConfig, len(hcpComponents))
 	for _, comp := range hcpComponents {
-		metrics, err := r.dependentMetrics(ctx, comp.collectorComponent)
+		cfg, err := r.componentConfig(ctx, comp.collectorComponent)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		metricsByComponent[comp.collectorComponent] = metrics
+		configByComponent[comp.collectorComponent] = cfg
 	}
 
-	desired := map[types.NamespacedName]struct{}{}
+	desiredSMs := map[types.NamespacedName]struct{}{}
+	desiredRules := map[types.NamespacedName]struct{}{}
 	// Namespaces where reconciliation failed are excluded from garbage collection, so that a transient
-	// error does not delete ServiceMonitors that are still needed.
+	// error does not delete resources that are still needed.
 	failedNamespaces := map[string]struct{}{}
 	var errs []error
 	requeue := false
@@ -156,12 +177,12 @@ func (r *HCPServiceMonitorReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 		identity := hcpClusterIdentity{id: hc.Spec.ClusterID, name: hc.Name}
 
 		for _, comp := range hcpComponents {
-			metrics := metricsByComponent[comp.collectorComponent]
-			if len(metrics) == 0 {
+			cfg := configByComponent[comp.collectorComponent]
+			if len(cfg.metrics) == 0 {
 				continue
 			}
 
-			sm, err := r.desiredServiceMonitor(ctx, namespace, comp, identity, metrics)
+			sm, err := r.desiredServiceMonitor(ctx, namespace, comp, identity, cfg.metrics)
 			if err != nil {
 				errs = append(errs, err)
 				failedNamespaces[namespace] = struct{}{}
@@ -171,19 +192,33 @@ func (r *HCPServiceMonitorReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 				continue
 			}
 
-			desired[client.ObjectKeyFromObject(sm)] = struct{}{}
+			desiredSMs[client.ObjectKeyFromObject(sm)] = struct{}{}
 			if err := r.applyServiceMonitor(ctx, sm); err != nil {
 				errs = append(errs, err)
+			}
+
+			// Rules are only copied where the series they use are scraped.
+			for _, rule := range desiredRuleCopies(namespace, cfg.rules) {
+				desiredRules[client.ObjectKeyFromObject(rule)] = struct{}{}
+				if err := r.applyPrometheusRule(ctx, rule); err != nil {
+					errs = append(errs, err)
+				}
 			}
 		}
 	}
 
-	err = deleteManagedHCPServiceMonitors(ctx, r.Client, r.Log, func(sm *promv1.ServiceMonitor) bool {
-		_, isDesired := desired[client.ObjectKeyFromObject(sm)]
-		_, isFailed := failedNamespaces[sm.Namespace]
-		return isDesired || isFailed
-	})
-	if err != nil {
+	keep := func(desired map[types.NamespacedName]struct{}) func(client.Object) bool {
+		return func(obj client.Object) bool {
+			_, isDesired := desired[client.ObjectKeyFromObject(obj)]
+			_, isFailed := failedNamespaces[obj.GetNamespace()]
+			// Never touch the source rules, whatever their labels.
+			return isDesired || isFailed || obj.GetNamespace() == r.Namespace
+		}
+	}
+	if err := deleteManagedHCPServiceMonitors(ctx, r.Client, r.Log, keep(desiredSMs)); err != nil {
+		errs = append(errs, err)
+	}
+	if err := deleteManagedHCPRules(ctx, r.Client, r.Log, keep(desiredRules)); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -199,7 +234,7 @@ func (r *HCPServiceMonitorReconciler) Reconcile(ctx context.Context, _ ctrl.Requ
 }
 
 // SetupWithManager sets up the HCP controller with the Manager.
-func (r *HCPServiceMonitorReconciler) SetupWithManager(mgr ctrl.Manager) error {
+func (r *HCPMonitoringReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	enqueue := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: hcpReconcileRequestName}}}
 	})
@@ -212,20 +247,36 @@ func (r *HCPServiceMonitorReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		predicate.Or[client.Object](predicate.GenerationChangedPredicate{}, predicate.LabelChangedPredicate{}),
 	)
 
+	// Sources are matched by namespace and component label. Copies are matched by label: the cache only
+	// holds labeled rules outside of the operator namespace, and removing the label is seen as a deletion.
+	prometheusRulePredicate := predicate.Or(
+		r.hcpCollectorPredicate(),
+		predicate.And(
+			predicate.NewPredicateFuncs(func(obj client.Object) bool {
+				return obj.GetNamespace() != r.Namespace && isManagedHCPRule(obj)
+			}),
+			predicate.Or[client.Object](predicate.GenerationChangedPredicate{}, predicate.LabelChangedPredicate{}),
+		),
+	)
+
 	return ctrl.NewControllerManagedBy(mgr).
-		Named("mcoa-hcp-servicemonitors").
+		Named("mcoa-hcp-monitoring").
 		Watches(&promv1.ServiceMonitor{}, enqueue, ctrlbuilder.WithPredicates(serviceMonitorPredicate)).
 		Watches(&prometheusv1alpha1.ScrapeConfig{}, enqueue, ctrlbuilder.WithPredicates(r.hcpCollectorPredicate())).
-		Watches(&promv1.PrometheusRule{}, enqueue, ctrlbuilder.WithPredicates(r.hcpCollectorPredicate())).
+		Watches(&promv1.PrometheusRule{}, enqueue, ctrlbuilder.WithPredicates(prometheusRulePredicate)).
 		Complete(r)
 }
 
-// CleanUpHCPServiceMonitors deletes all the HCP ServiceMonitors managed by the MCOA endpoint operator.
-func CleanUpHCPServiceMonitors(ctx context.Context, c client.Client, log logr.Logger) error {
-	return deleteManagedHCPServiceMonitors(ctx, c, log, func(*promv1.ServiceMonitor) bool { return false })
+// CleanUpHCPResources deletes all the HCP ServiceMonitors and PrometheusRules managed by the MCOA endpoint operator.
+func CleanUpHCPResources(ctx context.Context, c client.Client, log logr.Logger) error {
+	none := func(client.Object) bool { return false }
+	return errors.Join(
+		deleteManagedHCPServiceMonitors(ctx, c, log, none),
+		deleteManagedHCPRules(ctx, c, log, none),
+	)
 }
 
-func (r *HCPServiceMonitorReconciler) listHostedClusters(ctx context.Context) ([]hyperv1.HostedCluster, error) {
+func (r *HCPMonitoringReconciler) listHostedClusters(ctx context.Context) ([]hyperv1.HostedCluster, error) {
 	list := &hyperv1.HostedClusterList{}
 	if err := r.APIReader.List(ctx, list); err != nil {
 		if meta.IsNoMatchError(err) {
@@ -237,9 +288,16 @@ func (r *HCPServiceMonitorReconciler) listHostedClusters(ctx context.Context) ([
 	return list.Items, nil
 }
 
-// dependentMetrics returns the sorted list of metric names that must be scraped for the given HCP component:
-// those federated by MCOA's ScrapeConfigs and those used by the PrometheusRules evaluated on this cluster.
-func (r *HCPServiceMonitorReconciler) dependentMetrics(ctx context.Context, component string) ([]string, error) {
+type hcpComponentConfig struct {
+	// metrics is the sorted list of metric names that must be scraped: those federated by MCOA's
+	// ScrapeConfigs and those used by MCOA's PrometheusRules.
+	metrics []string
+	// rules are MCOA's PrometheusRules, copied into the HCP namespaces.
+	rules []promv1.PrometheusRule
+}
+
+// componentConfig returns MCOA's configuration for the given HCP component.
+func (r *HCPMonitoringReconciler) componentConfig(ctx context.Context, component string) (hcpComponentConfig, error) {
 	listOpts := []client.ListOption{
 		client.InNamespace(r.Namespace),
 		client.MatchingLabels{labelKeyComponent: component},
@@ -247,20 +305,23 @@ func (r *HCPServiceMonitorReconciler) dependentMetrics(ctx context.Context, comp
 
 	scrapeConfigs := &prometheusv1alpha1.ScrapeConfigList{}
 	if err := r.Client.List(ctx, scrapeConfigs, listOpts...); err != nil {
-		return nil, fmt.Errorf("failed to list ScrapeConfigs for component %s: %w", component, err)
+		return hcpComponentConfig{}, fmt.Errorf("failed to list ScrapeConfigs for component %s: %w", component, err)
 	}
 
 	rules := &promv1.PrometheusRuleList{}
 	if err := r.Client.List(ctx, rules, listOpts...); err != nil {
-		return nil, fmt.Errorf("failed to list PrometheusRules for component %s: %w", component, err)
+		return hcpComponentConfig{}, fmt.Errorf("failed to list PrometheusRules for component %s: %w", component, err)
 	}
 
-	return extractDependentMetrics(r.Log, scrapeConfigs.Items, rules.Items), nil
+	return hcpComponentConfig{
+		metrics: extractDependentMetrics(r.Log, scrapeConfigs.Items, rules.Items),
+		rules:   rules.Items,
+	}, nil
 }
 
 // desiredServiceMonitor builds the ServiceMonitor for an HCP component based on HyperShift's own ServiceMonitor.
 // It returns nil when HyperShift's ServiceMonitor doesn't exist (yet). Its creation triggers a new reconciliation.
-func (r *HCPServiceMonitorReconciler) desiredServiceMonitor(
+func (r *HCPMonitoringReconciler) desiredServiceMonitor(
 	ctx context.Context,
 	namespace string,
 	comp hcpComponent,
@@ -310,7 +371,7 @@ func (r *HCPServiceMonitorReconciler) desiredServiceMonitor(
 	return sm, nil
 }
 
-func (r *HCPServiceMonitorReconciler) metricRelabelConfigs(identity hcpClusterIdentity, metrics []string) []promv1.RelabelConfig {
+func (r *HCPMonitoringReconciler) metricRelabelConfigs(identity hcpClusterIdentity, metrics []string) []promv1.RelabelConfig {
 	return []promv1.RelabelConfig{
 		{
 			SourceLabels: []promv1.LabelName{"__name__"},
@@ -340,7 +401,68 @@ func (r *HCPServiceMonitorReconciler) metricRelabelConfigs(identity hcpClusterId
 	}
 }
 
-func (r *HCPServiceMonitorReconciler) applyServiceMonitor(ctx context.Context, desired *promv1.ServiceMonitor) error {
+// desiredRuleCopies returns the copies of MCOA's HCP PrometheusRules for the given HCP namespace.
+// Each source rule gets its own copy, as merging them could produce duplicate group names and an invalid rule file.
+// Source labels are not copied so that the copies can't be mistaken for MCOA's rules.
+func desiredRuleCopies(namespace string, sources []promv1.PrometheusRule) []*promv1.PrometheusRule {
+	ret := make([]*promv1.PrometheusRule, 0, len(sources))
+	for _, src := range sources {
+		ret = append(ret, &promv1.PrometheusRule{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      hcpRuleNamePrefix + src.Name,
+				Namespace: namespace,
+				Labels: map[string]string{
+					ManagedByLabelKey:           ManagedByLabelValue,
+					ruleEvaluationScopeLabelKey: ruleEvaluationScopeLeafValue,
+				},
+			},
+			Spec: *src.Spec.DeepCopy(),
+		})
+	}
+	return ret
+}
+
+// applyPrometheusRule creates or updates the rule. It reads the current state with the APIReader because the cache
+// only holds labeled rules outside of the operator namespace: a rule whose label was removed would be invisible
+// and its creation would fail.
+func (r *HCPMonitoringReconciler) applyPrometheusRule(ctx context.Context, desired *promv1.PrometheusRule) error {
+	current := &promv1.PrometheusRule{}
+	err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(desired), current)
+	switch {
+	case apierrors.IsNotFound(err):
+		if err := r.Client.Create(ctx, desired); err != nil {
+			return fmt.Errorf("failed to create PrometheusRule %s/%s: %w", desired.Namespace, desired.Name, err)
+		}
+		r.Log.Info("HCP PrometheusRule reconciled", "namespace", desired.Namespace, "name", desired.Name, "operation", controllerutil.OperationResultCreated)
+		return nil
+	case err != nil:
+		return fmt.Errorf("failed to get PrometheusRule %s/%s: %w", desired.Namespace, desired.Name, err)
+	}
+
+	labelsUpToDate := true
+	for k, v := range desired.Labels {
+		if current.Labels[k] != v {
+			labelsUpToDate = false
+			break
+		}
+	}
+	if labelsUpToDate && equality.Semantic.DeepEqual(current.Spec, desired.Spec) {
+		return nil
+	}
+
+	if current.Labels == nil {
+		current.Labels = map[string]string{}
+	}
+	maps.Copy(current.Labels, desired.Labels)
+	current.Spec = desired.Spec
+	if err := r.Client.Update(ctx, current); err != nil {
+		return fmt.Errorf("failed to update PrometheusRule %s/%s: %w", desired.Namespace, desired.Name, err)
+	}
+	r.Log.Info("HCP PrometheusRule reconciled", "namespace", desired.Namespace, "name", desired.Name, "operation", controllerutil.OperationResultUpdated)
+	return nil
+}
+
+func (r *HCPMonitoringReconciler) applyServiceMonitor(ctx context.Context, desired *promv1.ServiceMonitor) error {
 	sm := &promv1.ServiceMonitor{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, sm, func() error {
 		if sm.Labels == nil {
@@ -360,7 +482,7 @@ func (r *HCPServiceMonitorReconciler) applyServiceMonitor(ctx context.Context, d
 }
 
 // hcpCollectorPredicate filters the ScrapeConfigs and PrometheusRules delivered by MCOA for HCP metrics.
-func (r *HCPServiceMonitorReconciler) hcpCollectorPredicate() predicate.Predicate {
+func (r *HCPMonitoringReconciler) hcpCollectorPredicate() predicate.Predicate {
 	matches := func(obj client.Object) bool {
 		if obj == nil || obj.GetNamespace() != r.Namespace {
 			return false
@@ -401,7 +523,7 @@ func deleteManagedHCPServiceMonitors(
 	ctx context.Context,
 	c client.Client,
 	log logr.Logger,
-	keep func(*promv1.ServiceMonitor) bool,
+	keep func(client.Object) bool,
 ) error {
 	list := &promv1.ServiceMonitorList{}
 	if err := c.List(ctx, list, client.MatchingLabels{ManagedByLabelKey: ManagedByLabelValue}); err != nil {
@@ -479,4 +601,42 @@ func metricNamesFromExpr(expr string) ([]string, error) {
 		}
 	}
 	return ret, nil
+}
+
+func isManagedHCPRule(obj client.Object) bool {
+	return obj != nil &&
+		obj.GetLabels()[ManagedByLabelKey] == ManagedByLabelValue &&
+		strings.HasPrefix(obj.GetName(), hcpRuleNamePrefix)
+}
+
+// deleteManagedHCPRules deletes the HCP PrometheusRule copies managed by the MCOA endpoint operator,
+// except those for which keep returns true.
+func deleteManagedHCPRules(
+	ctx context.Context,
+	c client.Client,
+	log logr.Logger,
+	keep func(client.Object) bool,
+) error {
+	list := &promv1.PrometheusRuleList{}
+	if err := c.List(ctx, list, client.MatchingLabels{ManagedByLabelKey: ManagedByLabelValue}); err != nil {
+		if meta.IsNoMatchError(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to list managed HCP PrometheusRules: %w", err)
+	}
+
+	var errs []error
+	for i := range list.Items {
+		rule := &list.Items[i]
+		if !isManagedHCPRule(rule) || keep(rule) {
+			continue
+		}
+		if err := c.Delete(ctx, rule); client.IgnoreNotFound(err) != nil {
+			errs = append(errs, fmt.Errorf("failed to delete PrometheusRule %s/%s: %w", rule.Namespace, rule.Name, err))
+			continue
+		}
+		log.Info("HCP PrometheusRule deleted", "namespace", rule.Namespace, "name", rule.Name)
+	}
+
+	return errors.Join(errs...)
 }

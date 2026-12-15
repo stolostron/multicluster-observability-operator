@@ -121,8 +121,8 @@ func nominalHCPObjects() []client.Object {
 	}
 }
 
-func newTestHCPReconciler(c client.Client) *HCPServiceMonitorReconciler {
-	return &HCPServiceMonitorReconciler{
+func newTestHCPReconciler(c client.Client) *HCPMonitoringReconciler {
+	return &HCPMonitoringReconciler{
 		Client:      c,
 		APIReader:   c,
 		Log:         logr.Discard(),
@@ -130,6 +130,29 @@ func newTestHCPReconciler(c client.Client) *HCPServiceMonitorReconciler {
 		ClusterID:   hcpTestClusterID,
 		ClusterName: hcpTestClusterName,
 	}
+}
+
+func newTestManagedRule(name, namespace string) *promv1.PrometheusRule {
+	return &promv1.PrometheusRule{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels:    map[string]string{ManagedByLabelKey: ManagedByLabelValue},
+		},
+	}
+}
+
+var etcdRuleCopyName = hcpRuleNamePrefix + etcdHcpComponentLabel
+
+func getTestRule(t *testing.T, c client.Client, namespace, name string) (*promv1.PrometheusRule, bool) {
+	t.Helper()
+	rule := &promv1.PrometheusRule{}
+	err := c.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name}, rule)
+	if apierrors.IsNotFound(err) {
+		return nil, false
+	}
+	require.NoError(t, err)
+	return rule, true
 }
 
 func getTestSM(t *testing.T, c client.Client, namespace, name string) (*promv1.ServiceMonitor, bool) {
@@ -143,7 +166,7 @@ func getTestSM(t *testing.T, c client.Client, namespace, name string) (*promv1.S
 	return sm, true
 }
 
-func TestHCPServiceMonitorReconciler_Nominal(t *testing.T) {
+func TestHCPMonitoringReconciler_Nominal(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(newHCPTestScheme(t)).WithObjects(nominalHCPObjects()...).Build()
 	r := newTestHCPReconciler(c)
 
@@ -177,14 +200,32 @@ func TestHCPServiceMonitorReconciler_Nominal(t *testing.T) {
 	assert.Equal(t, "apiserver", *apiServerSM.Spec.Endpoints[0].RelabelConfigs[0].Replacement)
 	assert.Equal(t, "(apiserver_request_total)", apiServerSM.Spec.Endpoints[0].MetricRelabelConfigs[0].Regex)
 
+	// The etcd source rule is copied to the HCP namespace, with our labels only.
+	source, found := getTestRule(t, c, hcpTestAddonNamespace, etcdHcpComponentLabel)
+	require.True(t, found)
+	etcdRule, found := getTestRule(t, c, hcpTestHCPNamespace, etcdRuleCopyName)
+	require.True(t, found)
+	assert.Equal(t, map[string]string{
+		ManagedByLabelKey:           ManagedByLabelValue,
+		ruleEvaluationScopeLabelKey: ruleEvaluationScopeLeafValue,
+	}, etcdRule.Labels)
+	assert.Equal(t, source.Spec, etcdRule.Spec)
+
+	// There is no apiserver source rule, so only the etcd rule is copied.
+	rules := &promv1.PrometheusRuleList{}
+	require.NoError(t, c.List(context.Background(), rules, client.InNamespace(hcpTestHCPNamespace)))
+	assert.Len(t, rules.Items, 1)
+
 	// Idempotency: a second reconciliation doesn't change anything.
 	_, err = r.Reconcile(context.Background(), ctrl.Request{})
 	require.NoError(t, err)
 	etcdSM2, _ := getTestSM(t, c, hcpTestHCPNamespace, mcoaEtcdSmName)
 	assert.Equal(t, etcdSM.ResourceVersion, etcdSM2.ResourceVersion)
+	etcdRule2, _ := getTestRule(t, c, hcpTestHCPNamespace, etcdRuleCopyName)
+	assert.Equal(t, etcdRule.ResourceVersion, etcdRule2.ResourceVersion)
 }
 
-func TestHCPServiceMonitorReconciler(t *testing.T) {
+func TestHCPMonitoringReconciler(t *testing.T) {
 	noMatchErr := &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: hyperv1.GroupVersion.Group, Kind: "HostedCluster"}}
 
 	tests := []struct {
@@ -197,14 +238,24 @@ func TestHCPServiceMonitorReconciler(t *testing.T) {
 		expectPresent   []types.NamespacedName
 		expectAbsent    []types.NamespacedName
 		expectUntouched []types.NamespacedName
+		// Same for PrometheusRules.
+		expectRulesAbsent    []types.NamespacedName
+		expectRulesUntouched []types.NamespacedName
 	}{
 		{
-			name:    "HostedCluster CRD absent prunes managed ServiceMonitors",
-			objects: []client.Object{newTestManagedSM(mcoaEtcdSmName, hcpTestHCPNamespace)},
+			name: "HostedCluster CRD absent prunes managed resources",
+			objects: []client.Object{
+				newTestManagedSM(mcoaEtcdSmName, hcpTestHCPNamespace),
+				newTestManagedRule(etcdRuleCopyName, hcpTestHCPNamespace),
+				// Looks like a copy but is in the operator namespace, where only sources live.
+				newTestManagedRule(etcdRuleCopyName, hcpTestAddonNamespace),
+			},
 			listErr: noMatchErr,
 			expectAbsent: []types.NamespacedName{
 				{Namespace: hcpTestHCPNamespace, Name: mcoaEtcdSmName},
 			},
+			expectRulesAbsent:    []types.NamespacedName{{Namespace: hcpTestHCPNamespace, Name: etcdRuleCopyName}},
+			expectRulesUntouched: []types.NamespacedName{{Namespace: hcpTestAddonNamespace, Name: etcdRuleCopyName}},
 		},
 		{
 			name: "hosted cluster without clusterID is requeued",
@@ -225,13 +276,25 @@ func TestHCPServiceMonitorReconciler(t *testing.T) {
 			expectAbsent: []types.NamespacedName{{Namespace: hcpTestHCPNamespace, Name: mcoaEtcdSmName}},
 		},
 		{
-			name: "no HCP config prunes existing ServiceMonitors",
+			name: "no HCP config prunes existing resources",
 			objects: []client.Object{
 				newTestHostedCluster("hc-id"),
 				newTestHyperShiftSM(hypershift.EtcdSmName, "metrics"),
 				newTestManagedSM(mcoaEtcdSmName, hcpTestHCPNamespace),
+				newTestManagedRule(etcdRuleCopyName, hcpTestHCPNamespace),
 			},
-			expectAbsent: []types.NamespacedName{{Namespace: hcpTestHCPNamespace, Name: mcoaEtcdSmName}},
+			expectAbsent:      []types.NamespacedName{{Namespace: hcpTestHCPNamespace, Name: mcoaEtcdSmName}},
+			expectRulesAbsent: []types.NamespacedName{{Namespace: hcpTestHCPNamespace, Name: etcdRuleCopyName}},
+		},
+		{
+			name: "missing HyperShift ServiceMonitor prunes the rule copies",
+			objects: []client.Object{
+				newTestHostedCluster("hc-id"),
+				newTestHCPScrapeConfig(etcdHcpComponentLabel, "etcd_server_has_leader"),
+				newTestHCPRule(etcdHcpComponentLabel, `sum(grpc_server_started_total{job="etcd"})`),
+				newTestManagedRule(etcdRuleCopyName, hcpTestHCPNamespace),
+			},
+			expectRulesAbsent: []types.NamespacedName{{Namespace: hcpTestHCPNamespace, Name: etcdRuleCopyName}},
 		},
 		{
 			name: "ServiceMonitors of deleted hosted clusters are pruned, others are left untouched",
@@ -243,6 +306,11 @@ func TestHCPServiceMonitorReconciler(t *testing.T) {
 				newTestManagedSM("something-else", "clusters-deleted"),
 				// Legacy ServiceMonitor.
 				&promv1.ServiceMonitor{ObjectMeta: metav1.ObjectMeta{Name: hypershift.AcmEtcdSmName, Namespace: hcpTestHCPNamespace}},
+				newTestManagedRule(etcdRuleCopyName, "clusters-deleted"),
+				// Same name without our label: not ours.
+				&promv1.PrometheusRule{ObjectMeta: metav1.ObjectMeta{Name: etcdRuleCopyName, Namespace: "clusters-other"}},
+				// Our label without our prefix: not a copy.
+				newTestManagedRule("something-else", "clusters-deleted"),
 			),
 			expectPresent: []types.NamespacedName{
 				{Namespace: hcpTestHCPNamespace, Name: mcoaEtcdSmName},
@@ -254,15 +322,22 @@ func TestHCPServiceMonitorReconciler(t *testing.T) {
 				{Namespace: "clusters-deleted", Name: "something-else"},
 				{Namespace: hcpTestHCPNamespace, Name: hypershift.AcmEtcdSmName},
 			},
+			expectRulesAbsent: []types.NamespacedName{{Namespace: "clusters-deleted", Name: etcdRuleCopyName}},
+			expectRulesUntouched: []types.NamespacedName{
+				{Namespace: "clusters-other", Name: etcdRuleCopyName},
+				{Namespace: "clusters-deleted", Name: "something-else"},
+			},
 		},
 		{
 			name: "transient error is returned and does not prune the namespace",
 			objects: append(nominalHCPObjects(),
 				newTestManagedSM(mcoaEtcdSmName, hcpTestHCPNamespace),
+				newTestManagedRule(etcdRuleCopyName, hcpTestHCPNamespace),
 			),
-			getErr:          errors.New("transient"),
-			expectErr:       true,
-			expectUntouched: []types.NamespacedName{{Namespace: hcpTestHCPNamespace, Name: mcoaEtcdSmName}},
+			getErr:               errors.New("transient"),
+			expectErr:            true,
+			expectUntouched:      []types.NamespacedName{{Namespace: hcpTestHCPNamespace, Name: mcoaEtcdSmName}},
+			expectRulesUntouched: []types.NamespacedName{{Namespace: hcpTestHCPNamespace, Name: etcdRuleCopyName}},
 		},
 	}
 
@@ -308,16 +383,31 @@ func TestHCPServiceMonitorReconciler(t *testing.T) {
 				require.True(t, found, "expected %s to exist", key)
 				assert.Empty(t, sm.Spec.Endpoints, "expected %s to be untouched", key)
 			}
+			for _, key := range tt.expectRulesAbsent {
+				_, found := getTestRule(t, c, key.Namespace, key.Name)
+				assert.False(t, found, "expected rule %s to be absent", key)
+			}
+			for _, key := range tt.expectRulesUntouched {
+				rule, found := getTestRule(t, c, key.Namespace, key.Name)
+				require.True(t, found, "expected rule %s to exist", key)
+				assert.Empty(t, rule.Spec.Groups, "expected rule %s to be untouched", key)
+			}
 		})
 	}
 }
 
-func TestHCPServiceMonitorReconciler_UpdatesDrift(t *testing.T) {
+func TestHCPMonitoringReconciler_UpdatesDrift(t *testing.T) {
 	drifted := newTestManagedSM(mcoaEtcdSmName, hcpTestHCPNamespace)
 	drifted.Labels = map[string]string{"user": "label"}
 	drifted.Spec.Endpoints = []promv1.Endpoint{{Port: "wrong"}}
 
-	c := fake.NewClientBuilder().WithScheme(newHCPTestScheme(t)).WithObjects(append(nominalHCPObjects(), drifted)...).Build()
+	// Its managed-by label was removed, which hides it from the cache in production.
+	driftedRule := &promv1.PrometheusRule{
+		ObjectMeta: metav1.ObjectMeta{Name: etcdRuleCopyName, Namespace: hcpTestHCPNamespace, Labels: map[string]string{"user": "label"}},
+		Spec:       promv1.PrometheusRuleSpec{Groups: []promv1.RuleGroup{{Name: "wrong"}}},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(newHCPTestScheme(t)).WithObjects(append(nominalHCPObjects(), drifted, driftedRule)...).Build()
 
 	_, err := newTestHCPReconciler(c).Reconcile(context.Background(), ctrl.Request{})
 	require.NoError(t, err)
@@ -327,9 +417,16 @@ func TestHCPServiceMonitorReconciler_UpdatesDrift(t *testing.T) {
 	assert.Equal(t, "metrics", sm.Spec.Endpoints[0].Port)
 	assert.Equal(t, ManagedByLabelValue, sm.Labels[ManagedByLabelKey])
 	assert.Equal(t, "label", sm.Labels["user"])
+
+	rule, found := getTestRule(t, c, hcpTestHCPNamespace, etcdRuleCopyName)
+	require.True(t, found)
+	assert.Equal(t, "g", rule.Spec.Groups[0].Name)
+	assert.Equal(t, ManagedByLabelValue, rule.Labels[ManagedByLabelKey])
+	assert.Equal(t, ruleEvaluationScopeLeafValue, rule.Labels[ruleEvaluationScopeLabelKey])
+	assert.Equal(t, "label", rule.Labels["user"])
 }
 
-func TestHCPServiceMonitorReconciler_MissingClusterID(t *testing.T) {
+func TestHCPMonitoringReconciler_MissingClusterID(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(newHCPTestScheme(t)).Build()
 	r := newTestHCPReconciler(c)
 	r.ClusterID = ""
@@ -338,30 +435,37 @@ func TestHCPServiceMonitorReconciler_MissingClusterID(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestCleanUpHCPServiceMonitors(t *testing.T) {
+func TestCleanUpHCPResources(t *testing.T) {
 	unmanaged := &promv1.ServiceMonitor{ObjectMeta: metav1.ObjectMeta{Name: mcoaEtcdSmName, Namespace: "other"}}
 	c := fake.NewClientBuilder().WithScheme(newHCPTestScheme(t)).WithObjects(
 		newTestManagedSM(mcoaEtcdSmName, "ns1"),
 		newTestManagedSM(mcoaApiServerSmName, "ns2"),
 		unmanaged,
+		newTestManagedRule(etcdRuleCopyName, "ns1"),
+		&promv1.PrometheusRule{ObjectMeta: metav1.ObjectMeta{Name: etcdRuleCopyName, Namespace: "other"}},
 	).Build()
 
-	require.NoError(t, CleanUpHCPServiceMonitors(context.Background(), c, logr.Discard()))
+	require.NoError(t, CleanUpHCPResources(context.Background(), c, logr.Discard()))
 
 	list := &promv1.ServiceMonitorList{}
 	require.NoError(t, c.List(context.Background(), list))
 	require.Len(t, list.Items, 1)
 	assert.Equal(t, "other", list.Items[0].Namespace)
+
+	rules := &promv1.PrometheusRuleList{}
+	require.NoError(t, c.List(context.Background(), rules))
+	require.Len(t, rules.Items, 1)
+	assert.Equal(t, "other", rules.Items[0].Namespace)
 }
 
-func TestCleanUpHCPServiceMonitors_NoCRD(t *testing.T) {
+func TestCleanUpHCPResources_NoCRD(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(newHCPTestScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
 			return &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: promv1.SchemeGroupVersion.Group, Kind: "ServiceMonitor"}}
 		},
 	}).Build()
 
-	require.NoError(t, CleanUpHCPServiceMonitors(context.Background(), c, logr.Discard()))
+	require.NoError(t, CleanUpHCPResources(context.Background(), c, logr.Discard()))
 }
 
 func TestExtractDependentMetrics(t *testing.T) {

@@ -216,9 +216,9 @@ func doCleanup(args []string) error {
 
 	go func() {
 		defer wg.Done()
-		setupLog.Info("Cleaning up HCP ServiceMonitors")
-		if err := mcoa.CleanUpHCPServiceMonitors(ctx, cl, setupLog); err != nil {
-			addErr(fmt.Errorf("failed to clean up HCP ServiceMonitors: %w", err))
+		setupLog.Info("Cleaning up HCP ServiceMonitors and PrometheusRules")
+		if err := mcoa.CleanUpHCPResources(ctx, cl, setupLog); err != nil {
+			addErr(fmt.Errorf("failed to clean up HCP resources: %w", err))
 		}
 	}()
 
@@ -408,15 +408,15 @@ func runMCOA(args []string) {
 	}
 
 	if hcpMonitoringSupported {
-		if err = (&mcoa.HCPServiceMonitorReconciler{
+		if err = (&mcoa.HCPMonitoringReconciler{
 			Client:      mgr.GetClient(),
 			APIReader:   mgr.GetAPIReader(),
-			Log:         ctrl.Log.WithName("controllers").WithName("mcoa-hcp-servicemonitors"),
+			Log:         ctrl.Log.WithName("controllers").WithName("mcoa-hcp-monitoring"),
 			Namespace:   namespace,
 			ClusterID:   clusterID,
 			ClusterName: clusterName,
 		}).SetupWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create controller", "controller", "mcoa-hcp-servicemonitors")
+			setupLog.Error(err, "unable to create controller", "controller", "mcoa-hcp-monitoring")
 			os.Exit(1)
 		}
 	} else {
