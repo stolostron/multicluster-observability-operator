@@ -411,7 +411,7 @@ func TestGetTLSSecurityConfiguration(t *testing.T) {
 			adherence:   strict,
 			wantVersion: string(configv1.VersionTLS12),
 			wantCiphers: true,
-			wantCurves:  "4588,29,23,24",
+			wantCurves:  "X25519MLKEM768,X25519,CurveP256,CurveP384",
 		},
 		{
 			name: "strict + modern returns TLS 1.3 with empty ciphers",
@@ -421,7 +421,7 @@ func TestGetTLSSecurityConfiguration(t *testing.T) {
 			adherence:   strict,
 			wantVersion: string(configv1.VersionTLS13),
 			wantCiphers: false,
-			wantCurves:  "4588,29,23,24",
+			wantCurves:  "X25519MLKEM768,X25519,CurveP256,CurveP384",
 		},
 		{
 			name: "NoOpinion adherence defaults to intermediate",
@@ -431,7 +431,7 @@ func TestGetTLSSecurityConfiguration(t *testing.T) {
 			adherence:   configv1.TLSAdherencePolicyNoOpinion,
 			wantVersion: string(configv1.VersionTLS12),
 			wantCiphers: true,
-			wantCurves:  "4588,29,23,24",
+			wantCurves:  "X25519MLKEM768,X25519,CurveP256,CurveP384",
 		},
 		{
 			name: "custom profile with groups returns numeric curve preferences",
@@ -452,7 +452,7 @@ func TestGetTLSSecurityConfiguration(t *testing.T) {
 			adherence:   strict,
 			wantVersion: string(configv1.VersionTLS12),
 			wantCiphers: true,
-			wantCurves:  "29,24",
+			wantCurves:  "X25519,CurveP384",
 		},
 	}
 	for _, tt := range tests {
@@ -473,6 +473,40 @@ func TestGetTLSSecurityConfiguration(t *testing.T) {
 			}
 
 			assert.Equal(t, tt.wantCurves, curvePreferences, "curve preferences should match the profile groups")
+		})
+	}
+}
+
+func TestCurvePreferenceGoNames(t *testing.T) {
+	// The Observatorium CR curvePreferences value is consumed verbatim by both
+	// observatorium-api (--tls.curve-preferences) and Thanos
+	// (--grpc-server-tls-curves). Thanos rejects the IANA secp* spellings, so
+	// the conversion must emit Go crypto/tls constant names.
+	tests := []struct {
+		name   string
+		groups []configv1.TLSGroup
+		want   string
+	}{
+		{name: "empty", groups: nil, want: ""},
+		{
+			name:   "classic EC curves use Go names",
+			groups: []configv1.TLSGroup{configv1.TLSGroupSecP256r1, configv1.TLSGroupSecP384r1, configv1.TLSGroupSecP521r1},
+			want:   "CurveP256,CurveP384,CurveP521",
+		},
+		{
+			name:   "X25519 and post-quantum hybrids keep their names",
+			groups: []configv1.TLSGroup{configv1.TLSGroupX25519MLKEM768, configv1.TLSGroupX25519, configv1.TLSGroupSecP256r1MLKEM768, configv1.TLSGroupSecP384r1MLKEM1024},
+			want:   "X25519MLKEM768,X25519,SecP256r1MLKEM768,SecP384r1MLKEM1024",
+		},
+		{
+			name:   "unknown groups are skipped",
+			groups: []configv1.TLSGroup{configv1.TLSGroupX25519, "BOGUS_CURVE"},
+			want:   "X25519",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, curvePreferenceGoNames(tt.groups))
 		})
 	}
 }

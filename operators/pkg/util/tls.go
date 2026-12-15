@@ -203,9 +203,11 @@ func FetchTLSAdherencePolicy(ctx context.Context) (ocinfrav1.TLSAdherencePolicy,
 }
 
 // GetTLSSecurityConfiguration returns the TLS min version, comma-separated IANA
-// cipher suites and comma-separated numeric curve preferences (crypto/tls
-// CurveID values) from the cluster TLS profile. Curve preferences are empty
-// when the profile configures no groups.
+// cipher suites and comma-separated curve preferences from the cluster TLS
+// profile. Curve preferences are Go crypto/tls constant names (e.g.
+// "CurveP256,X25519"), the format accepted by both observatorium-api
+// (--tls.curve-preferences) and Thanos (--grpc-server-tls-curves). Empty when
+// the profile configures no groups.
 func GetTLSSecurityConfiguration(ctx context.Context) (minTLSVersion, cipherSuites, curvePreferences string, err error) {
 	tlsProfileSpec, err := GetOrCreateTLSProfileSpec(ctx)
 	if err != nil {
@@ -220,13 +222,13 @@ func GetTLSSecurityConfiguration(ctx context.Context) (minTLSVersion, cipherSuit
 	}
 	cipherSuites = strings.Join(ianaCiphers, ",")
 	minTLSVersion = string(tlsProfileSpec.MinTLSVersion)
-	curvePreferences = curvePreferencesCSV(tlsProfileSpec.Groups)
+	curvePreferences = curvePreferenceGoNames(tlsProfileSpec.Groups)
 	return
 }
 
 // curvePreferencesCSV converts OpenShift TLSGroup values to the comma-separated
-// numeric CurveID form (e.g. "29,23") used by kube-rbac-proxy and the
-// Observatorium CR curvePreferences field.
+// numeric CurveID form (e.g. "29,23") expected by kube-rbac-proxy's
+// --tls-curve-preferences flag.
 func curvePreferencesCSV(groups []ocinfrav1.TLSGroup) string {
 	curves := convertTLSGroups(groups)
 	if len(curves) == 0 {
@@ -237,6 +239,39 @@ func curvePreferencesCSV(groups []ocinfrav1.TLSGroup) string {
 		nums[i] = strconv.Itoa(int(c))
 	}
 	return strings.Join(nums, ",")
+}
+
+// tlsGroupToGoCurveName maps OpenShift TLSGroup values to Go crypto/tls curve
+// constant names. This is the common format accepted by observatorium-api
+// (--tls.curve-preferences) and Thanos (--grpc-server-tls-curves); the latter
+// does not accept the IANA secp* spellings, so the Go names are used for both.
+var tlsGroupToGoCurveName = map[ocinfrav1.TLSGroup]string{
+	ocinfrav1.TLSGroupX25519:             "X25519",
+	ocinfrav1.TLSGroupSecP256r1:          "CurveP256",
+	ocinfrav1.TLSGroupSecP384r1:          "CurveP384",
+	ocinfrav1.TLSGroupSecP521r1:          "CurveP521",
+	ocinfrav1.TLSGroupX25519MLKEM768:     "X25519MLKEM768",
+	ocinfrav1.TLSGroupSecP256r1MLKEM768:  "SecP256r1MLKEM768",
+	ocinfrav1.TLSGroupSecP384r1MLKEM1024: "SecP384r1MLKEM1024",
+}
+
+// curvePreferenceGoNames converts OpenShift TLSGroup values to the
+// comma-separated Go curve constant names. Groups with no mapping are logged
+// and skipped so consumers are never handed a value they would reject.
+func curvePreferenceGoNames(groups []ocinfrav1.TLSGroup) string {
+	names := make([]string, 0, len(groups))
+	var unrecognized []ocinfrav1.TLSGroup
+	for _, g := range groups {
+		if name, ok := tlsGroupToGoCurveName[g]; ok {
+			names = append(names, name)
+			continue
+		}
+		unrecognized = append(unrecognized, g)
+	}
+	if len(unrecognized) > 0 {
+		log.Info("ignoring TLS groups not supported by the observatorium/thanos curve name set", "groups", unrecognized)
+	}
+	return strings.Join(names, ",")
 }
 
 func SetTLSClientFunc(fn func() (client.Client, error)) {
