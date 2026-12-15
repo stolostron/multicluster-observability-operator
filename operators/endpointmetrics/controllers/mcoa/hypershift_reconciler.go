@@ -77,8 +77,9 @@ type hcpComponent struct {
 	sourceSMName string
 	// targetSMName is the name of the ServiceMonitor managed by this controller in the HCP namespace.
 	targetSMName string
-	// job is the job label value expected by the HCP rules and dashboards.
-	job string
+	// targetLabels are set on the scraped targets (including the up series) so that HCP series look like
+	// those of standalone clusters, as expected by the HCP rules, ScrapeConfigs and dashboards.
+	targetLabels map[string]string
 }
 
 var hcpComponents = []hcpComponent{
@@ -86,13 +87,18 @@ var hcpComponents = []hcpComponent{
 		collectorComponent: etcdHcpComponentLabel,
 		sourceSMName:       hypershift.EtcdSmName,
 		targetSMName:       mcoaEtcdSmName,
-		job:                "etcd",
+		targetLabels:       map[string]string{"job": "etcd"},
 	},
 	{
 		collectorComponent: apiserverHcpComponentLabel,
 		sourceSMName:       hypershift.ApiServerSmName,
 		targetSMName:       mcoaApiServerSmName,
-		job:                "apiserver",
+		targetLabels: map[string]string{
+			"job": "apiserver",
+			// On standalone clusters, the label comes from the default/kubernetes Service. The HCP Service is
+			// named kube-apiserver, which would not match filters such as up{service="kubernetes"}.
+			"service": "kubernetes",
+		},
 	},
 }
 
@@ -352,23 +358,30 @@ func (r *HCPMonitoringReconciler) desiredServiceMonitor(
 	for _, endpoint := range source.Spec.Endpoints {
 		ep := endpoint.DeepCopy()
 		sm.Spec.Endpoints = append(sm.Spec.Endpoints, promv1.Endpoint{
-			Interval:   hcpScrapeInterval,
-			Scheme:     ep.Scheme,
-			Port:       ep.Port,
-			TargetPort: ep.TargetPort,
-			TLSConfig:  ep.TLSConfig,
-			RelabelConfigs: []promv1.RelabelConfig{
-				{
-					TargetLabel: "job",
-					Action:      "replace",
-					Replacement: new(comp.job),
-				},
-			},
+			Interval:             hcpScrapeInterval,
+			Scheme:               ep.Scheme,
+			Port:                 ep.Port,
+			TargetPort:           ep.TargetPort,
+			TLSConfig:            ep.TLSConfig,
+			RelabelConfigs:       targetRelabelConfigs(comp.targetLabels),
 			MetricRelabelConfigs: r.metricRelabelConfigs(identity, metrics),
 		})
 	}
 
 	return sm, nil
+}
+
+func targetRelabelConfigs(targetLabels map[string]string) []promv1.RelabelConfig {
+	ret := make([]promv1.RelabelConfig, 0, len(targetLabels))
+	// Sorted for a stable spec, which avoids needless updates.
+	for _, name := range slices.Sorted(maps.Keys(targetLabels)) {
+		ret = append(ret, promv1.RelabelConfig{
+			TargetLabel: name,
+			Action:      "replace",
+			Replacement: new(targetLabels[name]),
+		})
+	}
+	return ret
 }
 
 func (r *HCPMonitoringReconciler) metricRelabelConfigs(identity hcpClusterIdentity, metrics []string) []promv1.RelabelConfig {

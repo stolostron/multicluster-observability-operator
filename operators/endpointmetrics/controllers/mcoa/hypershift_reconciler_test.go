@@ -197,7 +197,10 @@ func TestHCPMonitoringReconciler_Nominal(t *testing.T) {
 	require.True(t, found)
 	require.Len(t, apiServerSM.Spec.Endpoints, 1)
 	assert.Equal(t, "client", apiServerSM.Spec.Endpoints[0].Port)
-	assert.Equal(t, "apiserver", *apiServerSM.Spec.Endpoints[0].RelabelConfigs[0].Replacement)
+	assert.Equal(t, []promv1.RelabelConfig{
+		{TargetLabel: "job", Action: "replace", Replacement: ptr.To("apiserver")},
+		{TargetLabel: "service", Action: "replace", Replacement: ptr.To("kubernetes")},
+	}, apiServerSM.Spec.Endpoints[0].RelabelConfigs)
 	assert.Equal(t, "(apiserver_request_total)", apiServerSM.Spec.Endpoints[0].MetricRelabelConfigs[0].Regex)
 
 	// The etcd source rule is copied to the HCP namespace, with our labels only.
