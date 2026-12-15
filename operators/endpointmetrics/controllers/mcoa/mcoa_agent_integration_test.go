@@ -61,6 +61,9 @@ func TestMain(m *testing.M) {
 		filepath.Join("..", "observabilityendpoint", "testdata", "crd", "operators.coreos.com_subscriptions.yaml"),
 		filepath.Join("crds", "monitoring.rhobs_scrapeconfigs.yaml"),
 		filepath.Join("crds", "monitoring.rhobs_prometheusagents.yaml"),
+		filepath.Join("..", "..", "manifests", "prometheus", "crd", "servicemonitor_crd_0_53_1.yaml"),
+		filepath.Join("..", "..", "manifests", "prometheus", "crd", "prometheusrule_crd_0_53_1.yaml"),
+		filepath.Join("..", "observabilityendpoint", "testdata", "crd", "hostedclusters.hypershift.yaml"),
 	)
 
 	testEnv = &envtest.Environment{
