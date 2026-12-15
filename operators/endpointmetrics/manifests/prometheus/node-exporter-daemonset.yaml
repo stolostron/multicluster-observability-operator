@@ -24,6 +24,10 @@ spec:
         - --path.rootfs=/host/root
         - --no-collector.wifi
         - --no-collector.hwmon
+        # The accelerator collector is enabled by default in node_exporter 1.12+
+        # and panics at startup when its mapping file is absent; there is no
+        # accelerator inventory to report here.
+        - --no-collector.accelerator
         - --collector.filesystem.ignored-mount-points=^/(dev|proc|sys|var/lib/docker/.+|var/lib/kubelet/pods/.+)($|/)
         - --collector.netclass.ignored-devices=^(veth.*|[a-z0-9]+@if\d+)$
         - --collector.netdev.device-exclude=^(veth.*|[a-z0-9]+@if\d+)$
