@@ -48,9 +48,15 @@ func TestCheckDeploymentRolledOut(t *testing.T) {
 			}),
 			wantErr: "1 old replicas pending termination",
 		},
+		"updated replica not available during scale-down": {
+			dep: newDep(&three, 2, appv1.DeploymentStatus{
+				ObservedGeneration: 2, Replicas: 4, UpdatedReplicas: 4, ReadyReplicas: 3, AvailableReplicas: 3,
+			}),
+			wantErr: "3/4 updated replicas available",
+		},
 		"updated replicas not ready": {
 			dep: newDep(&three, 2, appv1.DeploymentStatus{
-				ObservedGeneration: 2, Replicas: 3, UpdatedReplicas: 3, ReadyReplicas: 2, AvailableReplicas: 2,
+				ObservedGeneration: 2, Replicas: 3, UpdatedReplicas: 3, ReadyReplicas: 2, AvailableReplicas: 3,
 			}),
 			wantErr: "2/3 ready replicas",
 		},

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	appv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -17,6 +18,10 @@ import (
 const (
 	MetricsInspectorDeploymentName = "observability-metrics-inspector"
 	observatoriumAPILabel          = "app.kubernetes.io/name=observatorium-api"
+
+	// kubeRequestTimeout bounds each API call so that a stalled request cannot block
+	// the synchronous Eventually callbacks past their polling timeout.
+	kubeRequestTimeout = 30 * time.Second
 )
 
 var metricsInspectorDashboardConfigMaps = []string{
@@ -38,8 +43,10 @@ var metricsInspectorQueries = []string{
 
 // CheckMetricsInspectorReady returns nil once the metrics-inspector deployment is fully rolled out.
 func CheckMetricsInspectorReady(opt TestOptions) error {
+	ctx, cancel := context.WithTimeout(context.Background(), kubeRequestTimeout)
+	defer cancel()
 	dep, err := GetKubeClient(opt, true).AppsV1().Deployments(MCO_NAMESPACE).
-		Get(context.TODO(), MetricsInspectorDeploymentName, metav1.GetOptions{})
+		Get(ctx, MetricsInspectorDeploymentName, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to get deployment %s/%s: %w", MCO_NAMESPACE, MetricsInspectorDeploymentName, err)
 	}
@@ -49,8 +56,10 @@ func CheckMetricsInspectorReady(opt TestOptions) error {
 // CheckObservatoriumAPIRolledOut returns nil once every observatorium-api deployment has
 // completed its rollout with all replicas ready and no pods left from a previous revision.
 func CheckObservatoriumAPIRolledOut(opt TestOptions) error {
+	ctx, cancel := context.WithTimeout(context.Background(), kubeRequestTimeout)
+	defer cancel()
 	deps, err := GetKubeClient(opt, true).AppsV1().Deployments(MCO_NAMESPACE).
-		List(context.TODO(), metav1.ListOptions{LabelSelector: observatoriumAPILabel})
+		List(ctx, metav1.ListOptions{LabelSelector: observatoriumAPILabel})
 	if err != nil {
 		return fmt.Errorf("failed to list observatorium-api deployments: %w", err)
 	}
@@ -85,11 +94,13 @@ func CheckMetricsInspectorMetrics(opt TestOptions) error {
 // CheckMetricsInspectorRemoved returns nil once the metrics-inspector deployment and its
 // dashboard ConfigMaps no longer exist.
 func CheckMetricsInspectorRemoved(opt TestOptions) error {
+	ctx, cancel := context.WithTimeout(context.Background(), kubeRequestTimeout)
+	defer cancel()
 	kubeClient := GetKubeClient(opt, true)
 	var errs []error
 
 	dep, err := kubeClient.AppsV1().Deployments(MCO_NAMESPACE).
-		Get(context.TODO(), MetricsInspectorDeploymentName, metav1.GetOptions{})
+		Get(ctx, MetricsInspectorDeploymentName, metav1.GetOptions{})
 	switch {
 	case err == nil:
 		errs = append(errs, FormatDeploymentStillExistsError(dep, MCO_NAMESPACE, MetricsInspectorDeploymentName))
@@ -98,7 +109,7 @@ func CheckMetricsInspectorRemoved(opt TestOptions) error {
 	}
 
 	for _, name := range metricsInspectorDashboardConfigMaps {
-		_, err := kubeClient.CoreV1().ConfigMaps(MCO_NAMESPACE).Get(context.TODO(), name, metav1.GetOptions{})
+		_, err := kubeClient.CoreV1().ConfigMaps(MCO_NAMESPACE).Get(ctx, name, metav1.GetOptions{})
 		switch {
 		case err == nil:
 			errs = append(errs, fmt.Errorf("configmap %s/%s still exists", MCO_NAMESPACE, name))
@@ -129,6 +140,10 @@ func checkDeploymentRolledOut(dep *appv1.Deployment) error {
 	if dep.Status.Replicas > dep.Status.UpdatedReplicas {
 		return fmt.Errorf("deployment %s/%s rollout in progress: %d old replicas pending termination",
 			dep.Namespace, dep.Name, dep.Status.Replicas-dep.Status.UpdatedReplicas)
+	}
+	if dep.Status.AvailableReplicas < dep.Status.UpdatedReplicas {
+		return fmt.Errorf("deployment %s/%s rollout in progress: %d/%d updated replicas available",
+			dep.Namespace, dep.Name, dep.Status.AvailableReplicas, dep.Status.UpdatedReplicas)
 	}
 	if dep.Status.ReadyReplicas < expected || dep.Status.AvailableReplicas < expected {
 		return FormatDeploymentNotReadyError(dep, dep.Namespace, dep.Name)
