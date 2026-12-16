@@ -211,6 +211,7 @@ func TestRenderGrafana(t *testing.T) {
 				require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, dep))
 				if len(dep.Spec.Template.Spec.Containers) >= 3 {
 					assertHasTLSArgs(t, dep.Spec.Template.Spec.Containers[2].Args, "grafana oauth-proxy")
+					assertHasTLSGroups(t, dep.Spec.Template.Spec.Containers[2].Args, "grafana oauth-proxy")
 				}
 			}
 

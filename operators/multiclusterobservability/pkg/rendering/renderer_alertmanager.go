@@ -146,8 +146,11 @@ func (r *MCORenderer) renderAlertManagerStatefulSet(ctx context.Context, res *re
 		if err != nil {
 			return nil, err
 		}
-		// TODO(ACM-49951): once the oauth-proxy image ships the --tls-groups flag (openshift/oauth-proxy#413),
-		// also apply TLS group preferences here: oauthProxyContainer.Args = util.SetTLSGroups(ctx, oauthProxyContainer.Args, "--tls-groups=").
+		// oauth-proxy takes TLS group names via --tls-groups (openshift/oauth-proxy#413).
+		oauthProxyContainer.Args, err = util.SetTLSGroups(ctx, oauthProxyContainer.Args, "--tls-groups=")
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if ok, image := mcoconfig.ReplaceImage(r.cr.Annotations, mcoconfig.DefaultImgRepository+"/"+mcoconfig.KubeRBACProxyImgName, mcoconfig.KubeRBACProxyKey); ok {
