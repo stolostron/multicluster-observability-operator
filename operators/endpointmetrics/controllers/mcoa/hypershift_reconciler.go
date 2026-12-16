@@ -221,10 +221,10 @@ func (r *HCPMonitoringReconciler) Reconcile(ctx context.Context, _ ctrl.Request)
 			return isDesired || isFailed || obj.GetNamespace() == r.Namespace
 		}
 	}
-	if err := deleteManagedHCPServiceMonitors(ctx, r.Client, r.Log, keep(desiredSMs)); err != nil {
+	if err := deleteManagedHCPServiceMonitors(ctx, r.Client, r.Log, keep(desiredSMs), false); err != nil {
 		errs = append(errs, err)
 	}
-	if err := deleteManagedHCPRules(ctx, r.Client, r.Log, keep(desiredRules)); err != nil {
+	if err := deleteManagedHCPRules(ctx, r.Client, r.Log, keep(desiredRules), false); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -274,11 +274,13 @@ func (r *HCPMonitoringReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // CleanUpHCPResources deletes all the HCP ServiceMonitors and PrometheusRules managed by the MCOA endpoint operator.
+// Being forbidden to list them is not an error: the endpoint operator can only have created them with the same
+// permissions. This happens when the MCOA chart doesn't grant them, which must not block the addon removal.
 func CleanUpHCPResources(ctx context.Context, c client.Client, log logr.Logger) error {
 	none := func(client.Object) bool { return false }
 	return errors.Join(
-		deleteManagedHCPServiceMonitors(ctx, c, log, none),
-		deleteManagedHCPRules(ctx, c, log, none),
+		deleteManagedHCPServiceMonitors(ctx, c, log, none, true),
+		deleteManagedHCPRules(ctx, c, log, none, true),
 	)
 }
 
@@ -531,16 +533,21 @@ func isManagedHCPServiceMonitorName(name string) bool {
 }
 
 // deleteManagedHCPServiceMonitors deletes the HCP ServiceMonitors managed by the MCOA endpoint operator,
-// except those for which keep returns true.
+// except those for which keep returns true. If ignoreForbiddenList is set, being forbidden to list them is not an error.
 func deleteManagedHCPServiceMonitors(
 	ctx context.Context,
 	c client.Client,
 	log logr.Logger,
 	keep func(client.Object) bool,
+	ignoreForbiddenList bool,
 ) error {
 	list := &promv1.ServiceMonitorList{}
 	if err := c.List(ctx, list, client.MatchingLabels{ManagedByLabelKey: ManagedByLabelValue}); err != nil {
 		if meta.IsNoMatchError(err) {
+			return nil
+		}
+		if ignoreForbiddenList && apierrors.IsForbidden(err) {
+			log.Info("Not allowed to list managed HCP ServiceMonitors, skipping", "error", err.Error())
 			return nil
 		}
 		return fmt.Errorf("failed to list managed HCP ServiceMonitors: %w", err)
@@ -623,16 +630,21 @@ func isManagedHCPRule(obj client.Object) bool {
 }
 
 // deleteManagedHCPRules deletes the HCP PrometheusRule copies managed by the MCOA endpoint operator,
-// except those for which keep returns true.
+// except those for which keep returns true. If ignoreForbiddenList is set, being forbidden to list them is not an error.
 func deleteManagedHCPRules(
 	ctx context.Context,
 	c client.Client,
 	log logr.Logger,
 	keep func(client.Object) bool,
+	ignoreForbiddenList bool,
 ) error {
 	list := &promv1.PrometheusRuleList{}
 	if err := c.List(ctx, list, client.MatchingLabels{ManagedByLabelKey: ManagedByLabelValue}); err != nil {
 		if meta.IsNoMatchError(err) {
+			return nil
+		}
+		if ignoreForbiddenList && apierrors.IsForbidden(err) {
+			log.Info("Not allowed to list managed HCP PrometheusRules, skipping", "error", err.Error())
 			return nil
 		}
 		return fmt.Errorf("failed to list managed HCP PrometheusRules: %w", err)

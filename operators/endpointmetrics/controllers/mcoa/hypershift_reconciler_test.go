@@ -471,6 +471,64 @@ func TestCleanUpHCPResources_NoCRD(t *testing.T) {
 	require.NoError(t, CleanUpHCPResources(context.Background(), c, logr.Discard()))
 }
 
+func TestCleanUpHCPResources_ListForbidden(t *testing.T) {
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Group: promv1.SchemeGroupVersion.Group, Resource: "servicemonitors"}, "", errors.New("denied"))
+
+	tests := []struct {
+		name      string
+		listErr   error
+		deleteErr error
+		expectErr bool
+	}{
+		{name: "forbidden list is skipped", listErr: forbidden},
+		{name: "other list errors are returned", listErr: errors.New("boom"), expectErr: true},
+		{name: "forbidden delete is returned", deleteErr: forbidden, expectErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(newHCPTestScheme(t)).
+				WithObjects(newTestManagedSM(mcoaEtcdSmName, "ns1")).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if tt.listErr != nil {
+							return tt.listErr
+						}
+						return c.List(ctx, list, opts...)
+					},
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if tt.deleteErr != nil {
+							return tt.deleteErr
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).Build()
+
+			err := CleanUpHCPResources(context.Background(), c, logr.Discard())
+			if tt.expectErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestHCPMonitoringReconciler_ListForbiddenIsAnError(t *testing.T) {
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Group: promv1.SchemeGroupVersion.Group, Resource: "servicemonitors"}, "", errors.New("denied"))
+	c := fake.NewClientBuilder().WithScheme(newHCPTestScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*promv1.ServiceMonitorList); ok {
+				return forbidden
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+
+	_, err := newTestHCPReconciler(c).Reconcile(context.Background(), ctrl.Request{})
+	require.Error(t, err)
+}
+
 func TestExtractDependentMetrics(t *testing.T) {
 	scrapeConfig := func(queries ...string) []prometheusv1alpha1.ScrapeConfig {
 		return []prometheusv1alpha1.ScrapeConfig{{Spec: prometheusv1alpha1.ScrapeConfigSpec{
