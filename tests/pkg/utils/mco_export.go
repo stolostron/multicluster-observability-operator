@@ -47,25 +47,25 @@ func CleanExportResources(opt TestOptions) error {
 
 	err = hubClient.CoreV1().ConfigMaps(MCO_NAMESPACE).
 		Delete(context.TODO(), allowlistCMname, metav1.DeleteOptions{})
-	if err != nil && errors.IsNotFound(err) {
+	if err != nil && !errors.IsNotFound(err) {
 		return err
 	}
 
 	err = hubClient.CoreV1().Secrets(MCO_NAMESPACE).
 		Delete(context.TODO(), endpointSName, metav1.DeleteOptions{})
-	if err != nil && errors.IsNotFound(err) {
+	if err != nil && !errors.IsNotFound(err) {
 		return err
 	}
 
 	err = hubClient.AppsV1().Deployments(MCO_NAMESPACE).
 		Delete(context.TODO(), deploymentName, metav1.DeleteOptions{})
-	if err != nil && errors.IsNotFound(err) {
+	if err != nil && !errors.IsNotFound(err) {
 		return err
 	}
 
 	err = hubClient.CoreV1().Services(MCO_NAMESPACE).
 		Delete(context.TODO(), svcName, metav1.DeleteOptions{})
-	if err != nil && errors.IsNotFound(err) {
+	if err != nil && !errors.IsNotFound(err) {
 		return err
 	}
 

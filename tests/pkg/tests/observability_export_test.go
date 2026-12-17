@@ -60,7 +60,10 @@ var _ = Describe("", func() {
 					yamlB,
 				)).NotTo(HaveOccurred())
 
-			By("Updating mco cr to inject WriteStorage")
+			// The metrics inspector is enabled in the same CR update so that its
+			// AdditionalWriteEndpoints entry shares the observatorium-api rollouts
+			// already triggered by WriteStorage injection and cleanup.
+			By("Updating mco cr to inject WriteStorage and enable the metrics inspector")
 			templatePath := "../../../examples/export/v1beta2"
 			if os.Getenv("IS_CANARY_ENV") != trueStr {
 				templatePath = "../../../examples/export/v1beta2/custom-certs"
@@ -93,6 +96,11 @@ var _ = Describe("", func() {
 				}
 			}
 
+			By("Waiting for the metrics-inspector deployment to be ready")
+			Eventually(func() error {
+				return utils.CheckMetricsInspectorReady(testOptions)
+			}, EventuallyTimeoutMinute*5, EventuallyIntervalSecond*5).Should(Succeed())
+
 			By("Waiting for metrics acm_remote_write_requests_total on grafana console")
 			Eventually(func() error {
 				query := fmt.Sprintf("acm_remote_write_requests_total{cluster=\"%s\"}", hubClusterName)
@@ -121,6 +129,18 @@ var _ = Describe("", func() {
 
 				return nil
 			}, EventuallyTimeoutMinute*5, EventuallyIntervalSecond*5).Should(Succeed())
+
+			By("Waiting for metrics-inspector operational metrics on grafana console")
+			Eventually(func() error {
+				return utils.CheckMetricsInspectorMetrics(testOptions)
+			}, EventuallyTimeoutMinute*5, EventuallyIntervalSecond*10).Should(Succeed())
+
+			// Checked after the mirrored write metrics: their presence proves the new
+			// observatorium-api revision is serving, so this cannot pass on the old one.
+			By("Checking observatorium-api is fully rolled out and healthy")
+			Eventually(func() error {
+				return utils.CheckObservatoriumAPIRolledOut(testOptions)
+			}, EventuallyTimeoutMinute*5, EventuallyIntervalSecond*5).Should(Succeed())
 		},
 	)
 
@@ -135,6 +155,12 @@ var _ = Describe("", func() {
 		cloudProvider := strings.ToLower(os.Getenv("CLOUD_PROVIDER"))
 		if !strings.Contains(cloudProvider, "ibmz") {
 			Expect(utils.CleanExportResources(testOptions)).NotTo(HaveOccurred())
+
+			By("Checking the metrics-inspector resources are removed once disabled")
+			Eventually(func() error {
+				return utils.CheckMetricsInspectorRemoved(testOptions)
+			}, EventuallyTimeoutMinute*3, EventuallyIntervalSecond*5).Should(Succeed())
+
 			Expect(utils.IntegrityChecking(testOptions)).NotTo(HaveOccurred())
 		}
 	})
