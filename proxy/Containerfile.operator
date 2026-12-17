@@ -1,12 +1,12 @@
 # Copyright Contributors to the Open Cluster Management project
 
-FROM registry.redhat.io/openshift/golang-builder:golang-builder-v1.26-rhel9 AS builder
+FROM registry.redhat.io/openshift/golang-builder:golang-builder-v1.27-rhel9 AS builder
 
 WORKDIR /workspace
 COPY go.sum go.mod ./
 COPY ./proxy ./proxy
 
-RUN CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime GOFLAGS="" go build -a -installsuffix cgo -v -o main proxy/cmd/main.go
+RUN GOFIPS140=v1.26.0 GOFLAGS="" go build -a -installsuffix cgo -v -o main proxy/cmd/main.go
 
 # IMPORTANT: When changing base image RHEL version (ubi9 → ubi10):
 # 1. Update FROM statement below
