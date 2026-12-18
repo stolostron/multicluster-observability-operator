@@ -7,6 +7,7 @@ package rendering
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	mcov1beta2 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta2"
@@ -14,8 +15,10 @@ import (
 	"github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/pkg/rendering/templates"
 	templatesutil "github.com/stolostron/multicluster-observability-operator/operators/pkg/rendering/templates"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -474,4 +477,34 @@ func TestRenderMCOATemplates(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRenderMCOAManagerCOOAuthorization(t *testing.T) {
+	templatesPath, err := filepath.Abs("../../manifests")
+	require.NoError(t, err)
+	t.Setenv(templatesutil.TemplatesPathEnvVar, templatesPath)
+	tmpls, err := templates.GetOrLoadMCOATemplates(templatesutil.NewTemplateRenderer(templatesPath))
+	require.NoError(t, err)
+	renderer := NewMCORenderer(&mcov1beta2.MultiClusterObservability{}, nil, nil)
+	for _, tmpl := range tmpls {
+		if tmpl.GetKind() != "ClusterRole" || tmpl.GetName() != "multicluster-observability-addon-manager" {
+			continue
+		}
+		obj, err := renderer.renderer.RenderClusterRole(tmpl.DeepCopy(), "test", nil)
+		require.NoError(t, err)
+		var role rbacv1.ClusterRole
+		require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, &role))
+		var grants []rbacv1.PolicyRule
+		for _, rule := range role.Rules {
+			if slices.Contains(rule.APIGroups, "authorization.observability.openshift.io") {
+				grants = append(grants, rule)
+			}
+		}
+		require.Len(t, grants, 1)
+		assert.ElementsMatch(t, []string{"prometheusagents"}, grants[0].Resources)
+		assert.ElementsMatch(t, []string{"create", "update", "delete"}, grants[0].Verbs)
+		assert.Empty(t, grants[0].ResourceNames)
+		return
+	}
+	t.Fatal("MCOA manager ClusterRole was not found")
 }
