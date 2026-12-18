@@ -127,7 +127,9 @@ func TestRender(t *testing.T) {
 		// container[0] = rbac-query-proxy, container[1] = oauth-proxy
 		require.GreaterOrEqual(t, len(dep.Spec.Template.Spec.Containers), 2)
 		assertHasTLSArgs(t, dep.Spec.Template.Spec.Containers[0].Args, "rbac-query-proxy")
+		assertHasTLSGroups(t, dep.Spec.Template.Spec.Containers[0].Args, "rbac-query-proxy")
 		assertHasTLSArgs(t, dep.Spec.Template.Spec.Containers[1].Args, "rbac-query-proxy oauth-proxy")
+		assertHasTLSGroups(t, dep.Spec.Template.Spec.Containers[1].Args, "rbac-query-proxy oauth-proxy")
 	}
 }
 

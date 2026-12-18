@@ -99,8 +99,11 @@ func (r *MCORenderer) renderProxyDeployment(ctx context.Context, res *resource.R
 		if err != nil {
 			return nil, err
 		}
-		// TODO(ACM-49951): once the oauth-proxy image ships the --tls-groups flag (openshift/oauth-proxy#413),
-		// also apply TLS group preferences here: args1 = util.SetTLSGroups(ctx, args1, "--tls-groups=").
+		// oauth-proxy takes TLS group names via --tls-groups (openshift/oauth-proxy#413).
+		args1, err = util.SetTLSGroups(ctx, args1, "--tls-groups=")
+		if err != nil {
+			return nil, err
+		}
 	}
 	spec.Containers[1].Args = args1
 	spec.NodeSelector = r.cr.Spec.NodeSelector
