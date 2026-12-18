@@ -26,9 +26,60 @@ import (
 	"github.com/stolostron/multicluster-observability-operator/collectors/metrics/pkg/logger"
 	oav1beta1 "github.com/stolostron/multicluster-observability-operator/operators/multiclusterobservability/api/v1beta1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+func TestCDIPVCNamespaceBeforeRename(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		labelFlag     []string
+		wantNamespace string
+	}{
+		{name: "restored namespace", wantNamespace: "tenant"},
+		{name: "explicit namespace override", labelFlag: []string{"namespace=forced"}, wantNamespace: "forced"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			configs, err := initShardedConfigs(&Options{
+				From:                   "http://localhost:9090",
+				ToUpload:               "http://localhost:9091",
+				WorkerNum:              1,
+				Matchers:               []string{`{__name__="kubevirt_cdi_pvc_allocated_size_bytes"}`},
+				DisableHyperShift:      true,
+				DisableStatusReporting: true,
+				LabelFlag:              test.labelFlag,
+				RenameFlag: []string{
+					"kubevirt_cdi_pvc_allocated_size_bytes=renamed_pvc_bytes",
+				},
+			}, AgentShardedForwarder)
+			require.NoError(t, err)
+			require.Len(t, configs, 1)
+
+			family := &clientmodel.MetricFamily{
+				Name: proto.String("kubevirt_cdi_pvc_allocated_size_bytes"),
+				Type: clientmodel.MetricType_GAUGE.Enum(),
+				Metric: []*clientmodel.Metric{{
+					Label: []*clientmodel.LabelPair{
+						{Name: proto.String("exported_namespace"), Value: proto.String("tenant")},
+						{Name: proto.String("namespace"), Value: proto.String("openshift-cnv")},
+					},
+					Gauge:       &clientmodel.Gauge{Value: proto.Float64(1024)},
+					TimestampMs: proto.Int64(time.Now().UnixMilli()),
+				}},
+			}
+			ok, err := configs[0].Transformer.Transform(family)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, "renamed_pvc_bytes", family.GetName())
+			require.Len(t, family.Metric, 1)
+			require.Equal(t, []*clientmodel.LabelPair{
+				{Name: proto.String("exported_namespace"), Value: proto.String("tenant")},
+				{Name: proto.String("namespace"), Value: proto.String(test.wantNamespace)},
+			}, family.Metric[0].Label)
+		})
+	}
+}
 
 func TestMultiWorkers(t *testing.T) {
 	opt := &Options{
