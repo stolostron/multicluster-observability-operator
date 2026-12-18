@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"runtime"
@@ -40,6 +41,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	crdclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -186,7 +188,7 @@ func doCleanup(args []string) error {
 		mu.Unlock()
 	}
 
-	wg.Add(3)
+	wg.Add(4)
 
 	go func() {
 		defer wg.Done()
@@ -209,6 +211,14 @@ func doCleanup(args []string) error {
 		setupLog.Info("Cleaning up OBO CRDs")
 		if err := mcoa.CleanUpCRDs(ctx, cl); err != nil {
 			addErr(fmt.Errorf("failed to clean up OBO CRDs: %w", err))
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		setupLog.Info("Cleaning up HCP ServiceMonitors and PrometheusRules")
+		if err := mcoa.CleanUpHCPResources(ctx, cl, setupLog); err != nil {
+			addErr(fmt.Errorf("failed to clean up HCP resources: %w", err))
 		}
 	}()
 
@@ -320,6 +330,19 @@ func runMCOA(args []string) {
 		os.Exit(1)
 	}
 
+	// The HCP controller watches ServiceMonitors and PrometheusRules. Their CRDs must exist for the cache
+	// and the watches to start, which is always the case on OpenShift where HyperShift runs.
+	hcpMonitoringSupported, err := areCRDsPresent(crdClient, "servicemonitors.monitoring.coreos.com", "prometheusrules.monitoring.coreos.com")
+	if err != nil {
+		setupLog.Error(err, "unable to check for monitoring CRDs")
+		os.Exit(1)
+	}
+
+	cacheOpts := mcoa.GetCacheOptions()
+	if hcpMonitoringSupported {
+		maps.Copy(cacheOpts.ByObject, mcoa.HCPCacheByObject(namespace))
+	}
+
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme: scheme,
 		Metrics: server.Options{
@@ -329,7 +352,7 @@ func runMCOA(args []string) {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "mcoa-cmo-config.open-cluster-management.io",
-		Cache:                  mcoa.GetCacheOptions(),
+		Cache:                  cacheOpts,
 		WebhookServer: ctrlwebhook.NewServer(ctrlwebhook.Options{
 			Port:    9443,
 			TLSOpts: []func(*tls.Config){tlsConfig},
@@ -382,6 +405,22 @@ func runMCOA(args []string) {
 	).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "mcoa-endpoint-controller")
 		os.Exit(1)
+	}
+
+	if hcpMonitoringSupported {
+		if err = (&mcoa.HCPMonitoringReconciler{
+			Client:      mgr.GetClient(),
+			APIReader:   mgr.GetAPIReader(),
+			Log:         ctrl.Log.WithName("controllers").WithName("mcoa-hcp-monitoring"),
+			Namespace:   namespace,
+			ClusterID:   clusterID,
+			ClusterName: clusterName,
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to create controller", "controller", "mcoa-hcp-monitoring")
+			os.Exit(1)
+		}
+	} else {
+		setupLog.Info("ServiceMonitor or PrometheusRule CRD not present, skipping HCP metrics collection")
 	}
 
 	if err := mgr.AddHealthzCheck("health", healthz.Ping); err != nil {
@@ -638,6 +677,19 @@ func runStandard(args []string) {
 		os.Exit(1)
 	}
 	cancel()
+}
+
+func areCRDsPresent(crdClient crdclientset.Interface, crdNames ...string) (bool, error) {
+	for _, name := range crdNames {
+		exists, err := operatorsutil.CheckCRDExist(crdClient, name)
+		if err != nil {
+			return false, fmt.Errorf("failed to check CRD %s: %w", name, err)
+		}
+		if !exists {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 type noOpRecorder struct{}

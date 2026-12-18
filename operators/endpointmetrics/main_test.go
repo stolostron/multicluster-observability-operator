@@ -7,6 +7,11 @@ package main
 import (
 	"reflect"
 	"testing"
+
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	crdfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 )
 
 func TestExecute(t *testing.T) {
@@ -105,6 +110,45 @@ func TestExecute(t *testing.T) {
 			}
 			if !reflect.DeepEqual(calledArgs, tt.expectedArgs) {
 				t.Errorf("expected args %v, got %v", tt.expectedArgs, calledArgs)
+			}
+		})
+	}
+}
+
+func TestAreCRDsPresent(t *testing.T) {
+	newCRD := func(name string) *apiextensionsv1.CustomResourceDefinition {
+		return &apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	}
+
+	tests := []struct {
+		name     string
+		existing []k8sruntime.Object
+		expected bool
+	}{
+		{
+			name:     "all present",
+			existing: []k8sruntime.Object{newCRD("a.example.com"), newCRD("b.example.com")},
+			expected: true,
+		},
+		{
+			name:     "one missing",
+			existing: []k8sruntime.Object{newCRD("a.example.com")},
+			expected: false,
+		},
+		{
+			name:     "none present",
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			present, err := areCRDsPresent(crdfake.NewClientset(tt.existing...), "a.example.com", "b.example.com")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if present != tt.expected {
+				t.Errorf("expected %v, got %v", tt.expected, present)
 			}
 		})
 	}
