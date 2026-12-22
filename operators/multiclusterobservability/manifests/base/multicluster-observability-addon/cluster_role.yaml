@@ -83,6 +83,11 @@
     - apiGroups: ["perses.dev"]
       resources: ["persesdashboards", "persesdatasources"]
       verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
+    # COO checks this virtual group in addition to native RBAC. The user-workload
+    # PrometheusAgent selects ScrapeConfigs across namespaces.
+    - apiGroups: ["authorization.observability.openshift.io"]
+      resources: ["persesdashboards", "persesdatasources", "prometheusagents", "prometheusagents/crossnamespace"]
+      verbs: ["create", "update", "delete"]
     - apiGroups: ["observability.openshift.io"]
       resources: ["uiplugins"]
       verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
