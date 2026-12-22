@@ -7,6 +7,7 @@ package rendering
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -602,6 +604,35 @@ func TestMCOAEnabled(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestRenderMCOAManagerCOOAuthorization(t *testing.T) {
+	templatesPath, err := filepath.Abs("../../manifests")
+	require.NoError(t, err)
+	t.Setenv(templatesutil.TemplatesPathEnvVar, templatesPath)
+	tmpls, err := templates.GetOrLoadMCOATemplates(templatesutil.NewTemplateRenderer(templatesPath))
+	require.NoError(t, err)
+
+	renderer := NewMCORenderer(&mcov1beta2.MultiClusterObservability{}, nil, nil)
+	for _, tmpl := range tmpls {
+		if tmpl.GetKind() != "ClusterRole" || tmpl.GetName() != "multicluster-observability-addon-manager" {
+			continue
+		}
+		obj, err := renderer.renderer.RenderClusterRole(t.Context(), tmpl.DeepCopy(), "test", nil)
+		require.NoError(t, err)
+		var role rbacv1.ClusterRole
+		require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, &role))
+		for _, rule := range role.Rules {
+			if slices.Contains(rule.APIGroups, "authorization.observability.openshift.io") {
+				assert.ElementsMatch(t, []string{"persesdashboards", "persesdatasources", "prometheusagents", "prometheusagents/crossnamespace"}, rule.Resources)
+				assert.ElementsMatch(t, []string{"create", "update", "delete"}, rule.Verbs)
+				assert.Empty(t, rule.ResourceNames)
+				return
+			}
+		}
+		t.Fatal("MCOA manager is missing COO authorization")
+	}
+	t.Fatal("MCOA manager ClusterRole was not found")
 }
 
 func TestRenderMCOATemplates(t *testing.T) {
