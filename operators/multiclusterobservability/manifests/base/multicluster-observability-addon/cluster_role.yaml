@@ -84,6 +84,11 @@
     - apiGroups: ["monitoring.rhobs"]
       resources: ["prometheusagents", "scrapeconfigs", "prometheusrules"]
       verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
+    # COO checks this virtual group in addition to native RBAC. The user-workload
+    # PrometheusAgent selects ScrapeConfigs across namespaces.
+    - apiGroups: ["authorization.observability.openshift.io"]
+      resources: ["prometheusagents", "prometheusagents/crossnamespace"]
+      verbs: ["create", "update", "delete"]
     # Role for watching and listing hosted clusters for setting HCPs monitoring
     - apiGroups: ["hypershift.openshift.io"]
       resources: ["hostedclusters"]
