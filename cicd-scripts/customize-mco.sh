@@ -17,7 +17,7 @@ source ./scripts/test-utils.sh
 LATEST_SNAPSHOT=${LATEST_SNAPSHOT:-$(get_latest_acm_snapshot)}
 
 # customize the images for testing
-export MULTICLUSTER_OBSERVABILITY_ADDON_IMAGE_REF="quay.io/stolostron/multicluster-observability-addon:5.2.0-PR827-90ceea087ce763a66ce915b9130dd65a5b1dc6ee"
+export MULTICLUSTER_OBSERVABILITY_ADDON_IMAGE_REF="quay.io/stolostron/multicluster-observability-addon:5.2.0-PR827-ba086b4366469ecaaf84995287b9e9236cec7eff"
 export OBO_PROMETHEUS_OPERATOR_IMAGE_REF="quay.io:443/acm-d/obo-prometheus-rhel9-operator:$VERSION-dev"
 
 # The TLS curve preferences wiring requires a kube-rbac-proxy image built from
