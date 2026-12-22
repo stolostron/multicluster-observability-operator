@@ -100,6 +100,11 @@ func (r *MCORenderer) renderGrafanaDeployments(
 		if err != nil {
 			return nil, err
 		}
+		// oauth-proxy takes TLS group names via --tls-groups (openshift/oauth-proxy#413).
+		spec.Containers[2].Args, err = util.SetTLSGroups(ctx, spec.Containers[2].Args, "--tls-groups=")
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	unstructuredObj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)

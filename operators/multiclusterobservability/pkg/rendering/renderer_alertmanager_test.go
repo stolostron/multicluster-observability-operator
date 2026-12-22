@@ -126,6 +126,7 @@ func TestAlertManagerRenderer(t *testing.T) {
 	// oauth-proxy (alertmanager-proxy) and kube-rbac-proxy must have TLS args
 	oauthArgs := sts.Spec.Template.Spec.Containers[2].Args
 	assertHasTLSArgs(t, oauthArgs, "alertmanager-proxy (oauth-proxy)")
+	assertHasTLSGroups(t, oauthArgs, "alertmanager-proxy (oauth-proxy)")
 	kubeRbacArgs := sts.Spec.Template.Spec.Containers[3].Args
 	assertHasTLSArgs(t, kubeRbacArgs, "kube-rbac-proxy")
 }
@@ -378,6 +379,21 @@ func assertHasTLSArgs(t *testing.T, args []string, containerName string) {
 	}
 	assert.True(t, hasCiphers, "%s: missing --tls-cipher-suites arg", containerName)
 	assert.True(t, hasMinVersion, "%s: missing --tls-min-version arg", containerName)
+}
+
+// assertHasTLSGroups verifies the name-based group flag is set to a non-empty
+// value, which is what oauth-proxy and rbac-query-proxy expect (kube-rbac-proxy
+// takes numeric CurveIDs via --tls-curve-preferences instead).
+func assertHasTLSGroups(t *testing.T, args []string, containerName string) {
+	t.Helper()
+
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "--tls-groups=") {
+			assert.NotEqual(t, "--tls-groups=", arg, "%s: --tls-groups must have a value", containerName)
+			return
+		}
+	}
+	assert.Failf(t, "missing --tls-groups arg", "%s: missing --tls-groups arg", containerName)
 }
 
 func makeBaseMco() *mcov1beta2.MultiClusterObservability {
