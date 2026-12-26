@@ -1522,3 +1522,146 @@ func TestNewAPISpecMetricsInspectorFeatureGate(t *testing.T) {
 		t.Errorf("ServerName = %q, want %q", tlsCfg.ServerName, mcoconfig.ServerCertCN)
 	}
 }
+
+// TestDeleteDelayPropagatesViaObservatoriumCR ensures that deleteDelay set in
+// the MCO CR is written to the Observatorium CR's compact spec and that
+// subsequent changes to deleteDelay trigger an update.
+//
+// Regression test for: github.com/stolostron/observatorium-operator
+// CompactSpec.DeleteDelay carries json:"deleteDelay,omitempty" while the three
+// sibling retention fields (retentionResolutionRaw/5m/1h) have no omitempty
+// and are listed as required in the CRD.  An absent deleteDelay key in the
+// Observatorium CR JSON causes locutus to fall back to the kube-thanos
+// hard-coded default of 48h, silently ignoring the value the operator wrote.
+func TestDeleteDelayPropagatesViaObservatoriumCR(t *testing.T) {
+	namespace := mcoconfig.GetDefaultNamespace()
+
+	mco := &mcov1beta2.MultiClusterObservability{
+		TypeMeta:   metav1.TypeMeta{Kind: "MultiClusterObservability"},
+		ObjectMeta: metav1.ObjectMeta{Name: mcoconfig.GetDefaultCRName()},
+		Spec: mcov1beta2.MultiClusterObservabilitySpec{
+			StorageConfig: &mcov1beta2.StorageConfig{
+				MetricObjectStorage: &mcoshared.PreConfiguredStorage{
+					Key:  "test",
+					Name: "test",
+				},
+				StorageClass:            storageClassName,
+				AlertmanagerStorageSize: "1Gi",
+				CompactStorageSize:      "1Gi",
+				RuleStorageSize:         "1Gi",
+				ReceiveStorageSize:      "1Gi",
+				StoreStorageSize:        "1Gi",
+			},
+			ObservabilityAddonSpec: &mcoshared.ObservabilityAddonSpec{
+				EnableMetrics: true,
+				Interval:      300,
+			},
+			AdvancedConfig: &mcov1beta2.AdvancedConfig{
+				RetentionConfig: &mcov1beta2.RetentionConfig{
+					DeleteDelay: "25h",
+				},
+			},
+		},
+	}
+
+	s := runtime.NewScheme()
+	scheme.AddToScheme(s)
+	mcov1beta2.SchemeBuilder.AddToScheme(s)
+	observatoriumv1alpha1.AddToScheme(s)
+
+	cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(mco, alertmanagerCABundleConfigMap()).Build()
+	mcoconfig.SetOperandNames(cl)
+	tlstesting.NewFakeTLSClientBuilder().Build(t)
+
+	_, err := GenerateObservatoriumCR(context.TODO(), cl, s, mco)
+	if err != nil {
+		t.Fatalf("GenerateObservatoriumCR failed: %v", err)
+	}
+
+	createdCR := &observatoriumv1alpha1.Observatorium{}
+	if err := cl.Get(context.TODO(), types.NamespacedName{
+		Name: mcoconfig.GetDefaultCRName(), Namespace: namespace,
+	}, createdCR); err != nil {
+		t.Fatalf("failed to get Observatorium CR: %v", err)
+	}
+
+	// deleteDelay: "25h" set in MCO CR must reach the Observatorium CR compact spec.
+	if createdCR.Spec.Thanos.Compact.DeleteDelay != "25h" {
+		t.Errorf("compact.DeleteDelay = %q after create, want %q",
+			createdCR.Spec.Thanos.Compact.DeleteDelay, "25h")
+	}
+
+	// Change to a different value and verify the Observatorium CR is updated.
+	mco.Spec.AdvancedConfig.RetentionConfig.DeleteDelay = "10h"
+	_, err = GenerateObservatoriumCR(context.TODO(), cl, s, mco)
+	if err != nil {
+		t.Fatalf("GenerateObservatoriumCR update failed: %v", err)
+	}
+
+	updatedCR := &observatoriumv1alpha1.Observatorium{}
+	if err := cl.Get(context.TODO(), types.NamespacedName{
+		Name: mcoconfig.GetDefaultCRName(), Namespace: namespace,
+	}, updatedCR); err != nil {
+		t.Fatalf("failed to get updated Observatorium CR: %v", err)
+	}
+
+	if updatedCR.Spec.Thanos.Compact.DeleteDelay != "10h" {
+		t.Errorf("compact.DeleteDelay = %q after update, want %q",
+			updatedCR.Spec.Thanos.Compact.DeleteDelay, "10h")
+	}
+}
+
+// TestNewCompactSpecDeleteDelay verifies that newCompactSpec correctly
+// propagates deleteDelay from the MCO CR's RetentionConfig, falling back to
+// the package-level default when it is not set.
+func TestNewCompactSpecDeleteDelay(t *testing.T) {
+	tests := []struct {
+		name          string
+		retentionConf *mcov1beta2.RetentionConfig
+		expectedDelay string
+	}{
+		{
+			name:          "custom deleteDelay propagates to CompactSpec",
+			retentionConf: &mcov1beta2.RetentionConfig{DeleteDelay: "25h"},
+			expectedDelay: "25h",
+		},
+		{
+			name:          "default deleteDelay used when RetentionConfig is nil",
+			retentionConf: nil,
+			expectedDelay: mcoconfig.DeleteDelay,
+		},
+		{
+			name:          "default deleteDelay used when DeleteDelay is empty string",
+			retentionConf: &mcov1beta2.RetentionConfig{DeleteDelay: ""},
+			expectedDelay: mcoconfig.DeleteDelay,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mco := &mcov1beta2.MultiClusterObservability{
+				Spec: mcov1beta2.MultiClusterObservabilitySpec{
+					InstanceSize: mcoconfig.Default,
+					StorageConfig: &mcov1beta2.StorageConfig{
+						CompactStorageSize: "1Gi",
+					},
+					ObservabilityAddonSpec: &mcoshared.ObservabilityAddonSpec{
+						EnableMetrics: true,
+					},
+				},
+			}
+
+			if tt.retentionConf != nil {
+				mco.Spec.AdvancedConfig = &mcov1beta2.AdvancedConfig{
+					RetentionConfig: tt.retentionConf,
+				}
+			}
+
+			compactSpec := newCompactSpec(mco, "test-sc")
+
+			if compactSpec.DeleteDelay != tt.expectedDelay {
+				t.Errorf("DeleteDelay = %q, want %q", compactSpec.DeleteDelay, tt.expectedDelay)
+			}
+		})
+	}
+}
